@@ -1,0 +1,529 @@
+const $ = (selector) => document.querySelector(selector)
+const dialog = $('dialog')
+const content = $('#content')
+const meals = {
+  breakfast: ['Завтрак', 'pancakes'],
+  lunch: ['Обед', 'burger'],
+  dinner: ['Ужин', 'sushi'],
+  snack: ['Перекус', 'apple'],
+}
+const nutrients = {
+  calories: ['Калории', 'ккал'],
+  protein: ['Белки', 'г', '#629bc5'],
+  fat: ['Жиры', 'г', '#dfa74f'],
+  carbs: ['Углеводы', 'г', '#9981c7'],
+}
+const defaults = { calories: 2000, protein: 125, fat: 67, carbs: 225 }
+const icon = (name) => '<svg aria-hidden="true"><use href="/icons.svg#' + name + '"/></svg>'
+const escapeHTML = (value) =>
+  String(value).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;')
+const number = (n, digits = 1) =>
+  n.toLocaleString('ru-RU', { maximumFractionDigits: digits }).replace(/(\d)(?=\d{3}(?:,|$))/g, '$1 ')
+const localDate = (date) =>
+  [date.getFullYear(), String(date.getMonth() + 1).padStart(2, '0'), String(date.getDate()).padStart(2, '0')].join(
+    '-',
+  )
+const today = () => localDate(new Date())
+const asDate = (key) => new Date(key + 'T12:00:00')
+const humanDate = (key) =>
+  asDate(key).toLocaleDateString('ru-RU', {
+    day: 'numeric',
+    month: 'long',
+    year: key.slice(0, 4) === today().slice(0, 4) ? undefined : 'numeric',
+  })
+const shortValues = (n) => 'Б ' + number(n.protein) + ' · Ж ' + number(n.fat) + ' · У ' + number(n.carbs) + ' г'
+const percent = (n, goal) => Math.min((n / goal) * 100, 100) + '%'
+let account
+let lastToday = today()
+let date = lastToday
+let day
+let requestID = 0
+let noticeTimer
+
+async function api(url, method = 'GET', data) {
+  const response = await fetch('/api/' + url, {
+    method,
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(data),
+  }).catch(() => {
+    throw Error('Нет связи с сервером. Проверьте подключение.')
+  })
+  const result = await response.json()
+  if (!response.ok) throw Error(result.error || 'Ошибка сервера')
+  return result
+}
+
+function showError(error) {
+  const output = $(dialog.open ? '#form-error' : '#error')
+  output.hidden = false
+  output.textContent = error.message
+  output.scrollIntoView({ block: 'nearest' })
+}
+
+function notice(message) {
+  clearTimeout(noticeTimer)
+  $('#notice').textContent = message
+  $('#notice').hidden = false
+  noticeTimer = setTimeout(() => ($('#notice').hidden = true), 2800)
+}
+
+function open(title, html) {
+  $('#modal-title').textContent = title
+  content.innerHTML = html
+  $('#form-error').hidden = true
+  if (!dialog.open) dialog.showModal()
+  dialog.scrollTop = 0
+}
+
+function onSubmit(action) {
+  const form = $('dialog form')
+  form.onsubmit = async (event) => {
+    event.preventDefault()
+    const button = form.querySelector('[type=submit]')
+    if (button.disabled) return
+    $('#form-error').hidden = true
+    button.disabled = true
+    try {
+      await action(form)
+    } catch (error) {
+      if (form.isConnected) showError(error)
+    } finally {
+      button.disabled = false
+    }
+  }
+}
+
+function render() {
+  const goals = account.settings?.goals ?? defaults
+  const { total, items } = day
+  $('#account span').textContent = account.login || 'Войти'
+  $('#date').value = date
+  $('#current').textContent = (date === today() ? 'Сегодня, ' : '') + humanDate(date)
+  $('#energy').innerHTML =
+    '<strong>' + number(total.calories, 0) + '</strong><span>/ ' + number(goals.calories) + ' ккал</span>'
+  $('#progress').style.width = percent(total.calories, goals.calories)
+  const left = Math.round(goals.calories - total.calories)
+  $('#remaining').innerHTML =
+    (left < 0 ? 'Сверх цели ' : 'Осталось ') + '<b>' + number(Math.abs(left)) + ' ккал</b>'
+  $('#macros').innerHTML = Object.entries(nutrients)
+    .slice(1)
+    .map(
+      ([key, [label, unit, color]]) =>
+        `<div style="--tone:${color}">
+      <div class="macro-name">${label}</div>
+      <div class="numbers"><strong>${number(total[key])}</strong><span>/ ${number(goals[key])} ${unit}</span></div>
+      <div class="track"><div style="width:${percent(total[key], goals[key])}"></div></div>
+    </div>`,
+    )
+    .join('')
+  $('#meals').innerHTML = Object.entries(meals)
+    .map(([key, [name, image]]) => {
+      const entries = items.filter((item) => item.meal === key)
+      const kcal = entries.reduce((sum, item) => sum + item.total.calories, 0)
+      return `<section class="meal">
+      <div class="meal-head">
+        <img src="/${image}.webp" alt="">
+        <div><h3>${name}</h3><p>${number(kcal, 0)} ккал</p></div>
+        <button data-add="${key}" class="round" aria-label="Добавить блюдо · ${name}">${icon('Plus')}</button>
+      </div>
+      ${entries
+        .map(
+          (item) => `<button class="entry" data-id="${item.id}">
+        <span>${escapeHTML(item.name)}<small>${number(item.grams)} г · ${number(item.total.calories, 0)} ккал · ${shortValues(item.total)}</small></span>${icon('Pencil')}
+      </button>`,
+        )
+        .join('')}
+    </section>`
+    })
+    .join('')
+}
+
+async function loadDay(key) {
+  const version = ++requestID
+  $('#error').hidden = true
+  try {
+    const result = await api('diary?date=' + key)
+    if (version !== requestID) return
+    date = key
+    day = result
+    render()
+  } catch (error) {
+    if (version === requestID) {
+      $('#date').value = date
+      showError(error)
+    }
+  }
+}
+
+function moveDay(step) {
+  const next = asDate(date)
+  next.setDate(next.getDate() + step)
+  if (next.getFullYear() >= 1900 && next.getFullYear() <= 9999) loadDay(localDate(next))
+}
+
+function history(month = date.slice(0, 7)) {
+  const start = asDate(month + '-01')
+  open(
+    'История',
+    `<div class="stack">
+    <div class="month">
+      <button id="older" aria-label="Предыдущий месяц">${icon('ChevronLeft')}</button>
+      ${start.toLocaleDateString('ru-RU', { month: 'long', year: 'numeric' })}
+      <button id="newer" aria-label="Следующий месяц">${icon('ChevronRight')}</button>
+    </div>
+    <div id="days" class="hint">Загрузка…</div>
+    <button class="outline" id="today">К сегодняшнему дню</button>
+  </div>`,
+  )
+  const list = $('#days')
+  function move(step) {
+    start.setMonth(start.getMonth() + step)
+    if (start.getFullYear() >= 1900 && start.getFullYear() <= 9999) history(localDate(start).slice(0, 7))
+  }
+  $('#older').onclick = () => move(-1)
+  $('#newer').onclick = () => move(1)
+  $('#today').onclick = () => {
+    dialog.close()
+    loadDay(today())
+  }
+  api('history?month=' + month)
+    .then((days) => {
+      list.className = ''
+      list.innerHTML =
+        days
+          .map(
+            (d) => `<button class="choice" data-day="${d.date}">
+      <span>${humanDate(d.date)}<small>${shortValues(d)}</small></span>${number(d.calories, 0)} ккал
+    </button>`,
+          )
+          .join('') || '<p class="hint">За этот месяц записей нет.</p>'
+      list.onclick = (event) => {
+        const row = event.target.closest('button')
+        if (row) {
+          dialog.close()
+          loadDay(row.dataset.day)
+        }
+      }
+    })
+    .catch((error) => {
+      if (list.isConnected) showError(error)
+    })
+}
+
+function decimal(name, label, value = '', max = 1000, min = 0) {
+  return `<label>${label}<input required name="${name}" type="text" inputmode="decimal"
+    value="${value}" pattern="[0-9]+([.,][0-9]+)?" title="Введите число" data-min="${min}" data-max="${max}"></label>`
+}
+
+function readNumber(form, name, validate = true) {
+  const input = form.elements[name]
+  const n = Number(input.value.replace(',', '.'))
+  const { min, max } = input.dataset
+  if (validate && (!Number.isFinite(n) || n < Number(min) || n > Number(max))) {
+    input.focus()
+    throw Error(input.parentElement.textContent.trim() + ' — допустимо от ' + min + ' до ' + max)
+  }
+  return n
+}
+
+function select(name, label, options, selected) {
+  return `<label>${label}<select name="${name}">${Object.entries(options)
+    .map(([key, value]) => `<option value="${key}" ${key === selected ? 'selected' : ''}>${value}</option>`)
+    .join('')}</select></label>`
+}
+
+function nutritionInputs(values = {}, goals = false) {
+  return (
+    '<div class="fields">' +
+    Object.entries(nutrients)
+      .map(([key, [name, unit]]) =>
+        decimal(
+          key,
+          name + ', ' + unit,
+          values[key],
+          goals ? (key === 'calories' ? 15000 : 2000) : key === 'calories' ? 1000 : 100,
+          goals ? 1 : 0,
+        ),
+      )
+      .join('') +
+    '</div>'
+  )
+}
+
+function readValues(form, validate = true) {
+  return Object.fromEntries(Object.keys(nutrients).map((key) => [key, readNumber(form, key, validate)]))
+}
+
+function search(meal, query = '') {
+  open(
+    'Добавить блюдо',
+    `<div class="stack">
+    <form class="row search">
+      <input type="search" required minlength="2" maxlength="100" name="query" placeholder="Найти продукт или блюдо" aria-label="Поиск по каталогу" value="${escapeHTML(query)}">
+      <button type="submit" class="primary" aria-label="Найти">${icon('Search')}</button>
+    </form>
+    <button class="outline" id="manual">${icon('Pencil')}Ввести вручную</button>
+    <div id="matches" aria-live="polite"></div>
+    <p class="hint">КБЖУ на 100 г из <a href="https://world.openfoodfacts.org/" target="_blank" rel="noopener">Open Food Facts</a> · <a href="https://opendatacommons.org/licenses/odbl/1-0/" target="_blank" rel="noopener">ODbL</a></p>
+  </div>`,
+  )
+  const input = $('input[name=query]')
+  $('#manual').onclick = () => editFood(meal, { name: input.value.trim() })
+  input.focus()
+  onSubmit(async (form) => {
+    const list = $('#matches')
+    const term = input.value.trim()
+    list.innerHTML = '<p class="hint">Ищем в каталоге…</p>'
+    try {
+      const matches = await api('search?q=' + encodeURIComponent(term))
+      if (!form.isConnected) return
+      list.innerHTML =
+        matches
+          .map(
+            (item, index) =>
+              `<button class="choice" data-index="${index}">
+          <span>${escapeHTML(item.name)}<small>${number(item.per100.calories)} ккал · ${shortValues(item.per100)}</small></span>${icon('ChevronRight')}
+        </button>`,
+          )
+          .join('') ||
+        '<p class="hint">Ничего не найдено с полными КБЖУ. Уточните запрос или введите данные вручную.</p>'
+      list.onclick = (event) => {
+        const row = event.target.closest('button')
+        if (row) editFood(meal, matches[row.dataset.index])
+      }
+    } catch (error) {
+      list.innerHTML = ''
+      throw error
+    }
+  })
+}
+
+function editFood(meal, item) {
+  const editing = Boolean(item.id)
+  open(
+    editing ? 'Изменить блюдо' : 'Новое блюдо',
+    `<form>
+    <label>Название<input name="food" required maxlength="140" value="${escapeHTML(item.name)}" placeholder="Например, омлет"></label>
+    <div class="fields">
+      ${select('meal', 'Приём пищи', Object.fromEntries(Object.entries(meals).map(([k, v]) => [k, v[0]])), meal)}
+      ${decimal('grams', 'Вес порции, г', item.grams ?? 100, 10000, 0.01)}
+    </div>
+    <h3>КБЖУ на 100 г</h3>
+    ${nutritionInputs(item.per100)}
+    <div class="panel" id="portion" aria-live="polite"></div>
+    <div class="row">
+      ${
+        editing
+          ? '<button class="outline danger" id="remove" type="button" aria-label="Удалить блюдо">' +
+            icon('Trash2') +
+            '</button>'
+          : '<button class="outline" id="back" type="button" aria-label="Назад к поиску">' +
+            icon('ArrowLeft') +
+            '</button>'
+      }
+      <button type="submit" class="primary">${editing ? 'Сохранить' : 'Добавить в дневник'}</button>
+    </div>
+  </form>`,
+  )
+  const form = $('dialog form')
+  function preview() {
+    const values = readValues(form, false)
+    const grams = readNumber(form, 'grams', false)
+    for (const key of Object.keys(values)) values[key] *= grams / 100
+    $('#portion').innerHTML =
+      form.checkValidity() && grams > 0
+        ? `<strong>В порции · ${number(values.calories)} ккал</strong>${shortValues(values)}`
+        : 'Укажите вес порции и КБЖУ на 100 г'
+  }
+  preview()
+  form.oninput = preview
+  if (editing) {
+    $('#remove').onclick = async (event) => {
+      if (!confirm('Удалить блюдо «' + item.name + '»?')) return
+      event.currentTarget.disabled = true
+      try {
+        await api('entries/' + item.id, 'DELETE')
+        dialog.close()
+        await loadDay(date)
+      } catch (error) {
+        if (form.isConnected) $('#remove').disabled = false
+        showError(error)
+      }
+    }
+  } else {
+    $('#back').onclick = () => search(form.elements.meal.value, form.elements.food.value)
+  }
+  onSubmit(async (form) => {
+    const entry = {
+      date,
+      meal: form.elements.meal.value,
+      name: form.elements.food.value.trim(),
+      grams: readNumber(form, 'grams'),
+      per100: readValues(form),
+    }
+    await api(editing ? 'entries/' + item.id : 'entries', editing ? 'PUT' : 'POST', entry)
+    dialog.close()
+    await loadDay(date)
+    notice(editing ? 'Изменения сохранены' : 'Блюдо добавлено')
+  })
+}
+
+function goals(
+  auto = !account.settings,
+  profile = account.settings?.profile,
+  values = account.settings?.goals ?? defaults,
+) {
+  const p = profile ?? {}
+  const activity = {
+    minimal: 'Минимальная · сидячая работа',
+    light: 'Лёгкая · 1–3 тренировки в неделю',
+    moderate: 'Средняя · 3–5 тренировок в неделю',
+    high: 'Высокая · 6–7 тренировок в неделю',
+    intense: 'Очень высокая · тяжёлый физический труд',
+  }
+  open(
+    'Мои цели',
+    `<div class="stack">
+    <div class="tabs">
+      <button id="auto" class="${auto ? 'active' : ''}">Рассчитать</button>
+      <button id="manual" class="${auto ? '' : 'active'}">Вручную</button>
+    </div>
+    ${
+      auto
+        ? `<form>
+      <div class="fields">
+        ${select('sex', 'Пол', { female: 'Женский', male: 'Мужской' }, p.sex)}
+        <label>Возраст, лет<input type="number" name="age" inputmode="numeric" min="18" max="100" required value="${p.age ?? ''}"></label>
+        ${decimal('height', 'Рост, см', p.height, 250, 100)}
+        ${decimal('weight', 'Вес, кг', p.weight, 350, 30)}
+      </div>
+      ${select('activity', 'Активность', activity, p.activity)}
+      ${select('aim', 'Цель', { maintain: 'Поддержание веса', lose: 'Снижение веса (−10%)', gain: 'Набор веса (+10%)' }, p.aim)}
+      <p class="hint">Ориентировочная норма для взрослых по формуле Миффлина — Сан Жеора. Доли калорий из белков, жиров и углеводов — 25%, 30% и 45%.</p>
+      <button type="submit" class="primary">Рассчитать норму</button>
+    </form>`
+        : `<form>
+      <p class="hint">Дневные цели можно изменить для каждого показателя.</p>
+      ${nutritionInputs(values, true)}
+      <button type="submit" class="primary">Сохранить цели</button>
+    </form>`
+    }
+  </div>`,
+  )
+  $('#auto').onclick = () => goals(true, profile, values)
+  $('#manual').onclick = () => goals(false, profile, values)
+  onSubmit(async (form) => {
+    if (auto) {
+      const data = Object.fromEntries(new FormData(form))
+      data.age = Number(data.age)
+      data.height = readNumber(form, 'height')
+      data.weight = readNumber(form, 'weight')
+      const calculated = await api('calculate', 'POST', data)
+      if (form.isConnected) goals(false, data, calculated)
+      return
+    }
+    account.settings = await api('goals', 'PUT', { goals: readValues(form), profile })
+    dialog.close()
+    render()
+    notice('Цели сохранены')
+  })
+}
+
+const channel = typeof BroadcastChannel === 'function' ? new BroadcastChannel('ration') : null
+if (channel) channel.onmessage = () => location.reload()
+
+function auth(register = false) {
+  if (account.login) {
+    open(
+      'Аккаунт',
+      `<div class="stack">
+      <div class="panel"><strong>${escapeHTML(account.login)}</strong>Войдите с этим логином на другом устройстве, чтобы открыть свой дневник.</div>
+      <button id="logout" class="outline">${icon('LogOut')}Выйти</button>
+    </div>`,
+    )
+    $('#logout').onclick = async () => {
+      try {
+        await api('logout', 'POST')
+        channel?.postMessage('logout')
+        location.reload()
+      } catch (error) {
+        showError(error)
+      }
+    }
+    return
+  }
+  open(
+    register ? 'Создать аккаунт' : 'Войти в аккаунт',
+    `<form>
+    <p class="hint">${register ? 'Гостевые записи и цели сохранятся в новом аккаунте.' : 'Гостевой дневник доступен 30 дней. При входе в существующий аккаунт гостевые записи будут потеряны. Для их сохранения создайте аккаунт.'}</p>
+    <label>Логин<input name="login" required minlength="3" maxlength="48" autocomplete="username" placeholder="От 3 символов"></label>
+    <label>Пароль<input type="password" name="password" required minlength="8" autocomplete="${register ? 'new-password' : 'current-password'}" placeholder="От 8 символов"></label>
+    <button type="submit" class="primary">${register ? 'Зарегистрироваться' : 'Войти'}</button>
+    <button type="button" class="text-btn" id="toggle-auth">${register ? 'Уже есть аккаунт? Войти' : 'Создать аккаунт'}</button>
+  </form>`,
+  )
+  $('#toggle-auth').onclick = () => auth(!register)
+  onSubmit(async (form) => {
+    account = await api(register ? 'register' : 'login', 'POST', Object.fromEntries(new FormData(form)))
+    channel?.postMessage('account')
+    dialog.close()
+    await loadDay(date)
+    notice(register ? 'Аккаунт создан' : 'Вы вошли в аккаунт')
+  })
+}
+
+$('#close').onclick = () => dialog.close()
+dialog.onclose = () => content.replaceChildren()
+$('#prev').onclick = () => moveDay(-1)
+$('#next').onclick = () => moveDay(1)
+$('#date').onchange = (event) => {
+  const input = event.target
+  if (input.value && input.validity.valid) loadDay(input.value)
+  else input.value = date
+}
+$('#date').onclick = (event) => {
+  if (event.target.showPicker) {
+    event.preventDefault()
+    event.target.showPicker()
+  }
+}
+$('#journal').onclick = () => {
+  loadDay(today())
+  window.scrollTo(0, 0)
+}
+$('#history').onclick = () => history()
+$('#goals').onclick = () => goals()
+$('#account').onclick = () => auth()
+$('#add').onclick = () => {
+  const hour = new Date().getHours()
+  search(hour < 11 ? 'breakfast' : hour < 16 ? 'lunch' : hour < 21 ? 'dinner' : 'snack')
+}
+$('#meals').onclick = (event) => {
+  const button = event.target.closest('button')
+  if (!button) return
+  if (button.dataset.add) return search(button.dataset.add)
+  const item = day.items.find((item) => item.id === Number(button.dataset.id))
+  editFood(item.meal, item)
+}
+
+async function refresh() {
+  if ((account && document.hidden) || dialog.open) return
+  const version = requestID
+  try {
+    const user = await api('session', 'POST')
+    if (version !== requestID || dialog.open) return
+    const currentDay = today()
+    const key = date === lastToday ? currentDay : date
+    lastToday = currentDay
+    account = user
+    await loadDay(key)
+  } catch (error) {
+    showError(error)
+  }
+}
+
+await refresh()
+document.addEventListener('visibilitychange', refresh)
+setInterval(() => {
+  if (lastToday !== today()) refresh()
+}, 60000)

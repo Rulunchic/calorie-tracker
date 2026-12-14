@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#f8f9f6">
+  <title>Рацион — дневник питания</title>
+  <link rel="icon" href="/logo.svg">
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+  <script type="module" src="/viewer.js"></script>
+</head>
+<body>
+  <header>
+    <div class="wrap top">
+      <a class="brand" href="/"><img src="/logo.svg" alt="">Рацион</a>
+      <nav aria-label="Навигация">
+        <button id="journal" class="active"><svg><use href="/icons.svg#BookOpen"/></svg>Дневник</button>
+        <button id="history"><svg><use href="/icons.svg#History"/></svg>История</button>
+        <button id="goals"><svg><use href="/icons.svg#Target"/></svg>Мои цели</button>
+      </nav>
+      <button id="account" class="outline"><svg><use href="/icons.svg#UserRound"/></svg><span>Войти</span></button>
+    </div>
+  </header>
+  <main class="wrap">
+    <div class="section-head">
+      <h1>Дневник питания</h1>
+      <div class="dates">
+        <button id="prev" aria-label="Предыдущий день"><svg><use href="/icons.svg#ChevronLeft"/></svg></button>
+        <label><svg><use href="/icons.svg#CalendarDays"/></svg><span id="current"></span>
+          <input type="date" id="date" aria-label="Дата дневника" min="1900-01-01" max="9999-12-31">
+        </label>
+        <button id="next" aria-label="Следующий день"><svg><use href="/icons.svg#ChevronRight"/></svg></button>
+      </div>
+    </div>
+    <div id="error" role="alert" hidden></div>
+    <section class="summary" aria-label="Итого за день">
+      <div class="energy">
+        <div class="energy-title"><svg><use href="/icons.svg#Flame"/></svg>Калории</div>
+        <div class="numbers" id="energy"></div>
+        <div class="track"><div id="progress"></div></div>
+        <div id="remaining"></div>
+      </div>
+      <div id="macros"></div>
+      <div class="viewer" aria-label="Модели блюд">
+        <div class="stage">
+          <img id="fallback" src="/salad.webp" alt="Боул">
+          <canvas hidden aria-label="Вращайте блюдо пальцем или мышью"></canvas>
+        </div>
+        <button id="spin" hidden aria-label="Остановить вращение"><svg><use href="/icons.svg#Pause"/></svg></button>
+        <div id="dots"></div>
+      </div>
+    </section>
+    <div class="section-head meals-heading">
+      <h2>Приёмы пищи</h2>
+      <button id="add" class="primary"><svg><use href="/icons.svg#Plus"/></svg>Добавить<span class="wide"> блюдо</span></button>
+    </div>
+    <div id="meals"></div>
+  </main>
+  <dialog aria-labelledby="modal-title">
+    <div class="dialog-title">
+      <h2 id="modal-title"></h2>
+      <button id="close" class="round" aria-label="Закрыть"><svg><use href="/icons.svg#X"/></svg></button>
+    </div>
+    <div id="content"></div>
+    <div role="alert" id="form-error" hidden></div>
+  </dialog>
+  <div id="notice" role="status" hidden></div>
+</body>
+</html>
