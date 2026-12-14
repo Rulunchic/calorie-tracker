@@ -1,3 +1,12 @@
 /calorie-tracker
 *.db
 *.db-*
+/node_modules/
+/src-tauri/target/
+/src-tauri/gen/schemas/
+/src-tauri/gen/android/app/src/main/jniLibs/
+/src-tauri/gen/android/.kotlin/
+*.apk
+*.apk.idsig
+*.jks
+*.p12

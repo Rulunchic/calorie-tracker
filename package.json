@@ -1,0 +1,11 @@
+{
+  "name": "ration",
+  "private": true,
+  "scripts": {
+    "tauri": "tauri",
+    "android": "tauri android build --apk --target aarch64 x86_64"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "2.13.1"
+  }
+}

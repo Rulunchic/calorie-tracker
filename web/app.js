@@ -36,7 +36,7 @@ const humanDate = (key) =>
   })
 const shortValues = (n) => 'Б ' + number(n.protein) + ' · Ж ' + number(n.fat) + ' · У ' + number(n.carbs) + ' г'
 const percent = (n, goal) => Math.min((n / goal) * 100, 100) + '%'
-let account
+let settings
 let lastToday = today()
 let date = lastToday
 let day
@@ -44,6 +44,14 @@ let requestID = 0
 let noticeTimer
 
 async function api(url, method = 'GET', data) {
+  if (window.__TAURI__) {
+    const json = await window.__TAURI__.core.invoke('request', {
+      method, path: url, body: JSON.stringify(data ?? null),
+    }).catch(() => { throw Error('Не удалось выполнить операцию на устройстве.') })
+    const result = JSON.parse(json)
+    if (result?.error) throw Error(result.error)
+    return result
+  }
   const response = await fetch('/api/' + url, {
     method,
     headers: { 'Content-Type': 'application/json' },
@@ -97,9 +105,8 @@ function onSubmit(action) {
 }
 
 function render() {
-  const goals = account.settings?.goals ?? defaults
+  const goals = settings?.goals ?? defaults
   const { total, items } = day
-  $('#account span').textContent = account.login || 'Войти'
   $('#date').value = date
   $('#current').textContent = (date === today() ? 'Сегодня, ' : '') + humanDate(date)
   $('#energy').innerHTML =
@@ -405,6 +412,7 @@ function scanner(meal, query) {
   }
   form.onsubmit = (event) => {
     event.preventDefault()
+    form.elements.code.blur()
     read(() => ({ code: form.elements.code.value }), 'Ищем продукт…')
   }
 }
@@ -491,9 +499,9 @@ function editFood(meal, item) {
 }
 
 function goals(
-  auto = !account.settings,
-  profile = account.settings?.profile,
-  values = account.settings?.goals ?? defaults,
+  auto = !settings,
+  profile = settings?.profile,
+  values = settings?.goals ?? defaults,
 ) {
   const p = profile ?? {}
   const activity = {
@@ -544,55 +552,78 @@ function goals(
       if (form.isConnected) goals(false, data, calculated)
       return
     }
-    account.settings = await api('goals', 'PUT', { goals: readValues(form), profile })
+    settings = await api('goals', 'PUT', { goals: readValues(form), profile })
     dialog.close()
     render()
     notice('Цели сохранены')
   })
 }
 
-const channel = typeof BroadcastChannel === 'function' ? new BroadcastChannel('ration') : null
-if (channel) channel.onmessage = () => location.reload()
+let updateRequest
+let updateInfo
+const updateButton = $('#updates')
 
-function auth(register = false) {
-  if (account.login) {
-    open(
-      'Аккаунт',
-      `<div class="stack">
-      <div class="panel"><strong>${escapeHTML(account.login)}</strong>Войдите с этим логином на другом устройстве, чтобы открыть свой дневник.</div>
-      <button id="logout" class="outline">${icon('LogOut')}Выйти</button>
-    </div>`,
-    )
-    $('#logout').onclick = async () => {
-      try {
-        await api('logout', 'POST')
-        channel?.postMessage('logout')
-        location.reload()
-      } catch (error) {
-        showError(error)
-      }
-    }
-    return
+async function checkUpdates() {
+  if (!updateRequest) {
+    updateRequest = api('updates').then((info) => {
+      updateInfo = info
+      updateButton.classList.toggle('available', Boolean(info.download))
+      updateButton.querySelector('span').textContent = info.download ? 'Обновить' : 'Обновления'
+      return info
+    }).finally(() => { updateRequest = null })
   }
-  open(
-    register ? 'Создать аккаунт' : 'Войти в аккаунт',
-    `<form>
-    <p class="hint">${register ? 'Гостевые записи и цели сохранятся в новом аккаунте.' : 'Гостевой дневник доступен 30 дней. При входе в существующий аккаунт гостевые записи будут потеряны. Для их сохранения создайте аккаунт.'}</p>
-    <label>Логин<input name="login" required minlength="3" maxlength="48" autocomplete="username" placeholder="От 3 символов"></label>
-    <label>Пароль<input type="password" name="password" required minlength="8" autocomplete="${register ? 'new-password' : 'current-password'}" placeholder="От 8 символов"></label>
-    <button type="submit" class="primary">${register ? 'Зарегистрироваться' : 'Войти'}</button>
-    <button type="button" class="text-btn" id="toggle-auth">${register ? 'Уже есть аккаунт? Войти' : 'Создать аккаунт'}</button>
-  </form>`,
-  )
-  $('#toggle-auth').onclick = () => auth(!register)
-  onSubmit(async (form) => {
-    account = await api(register ? 'register' : 'login', 'POST', Object.fromEntries(new FormData(form)))
-    channel?.postMessage('account')
-    dialog.close()
-    await loadDay(date)
-    notice(register ? 'Аккаунт создан' : 'Вы вошли в аккаунт')
-  })
+  return updateRequest
 }
+
+function showUpdates() {
+  open('Обновления', `<div class="stack">
+    <p id="version"></p>
+    <p class="hint" id="update-status" role="status"></p>
+    <button class="primary" id="download" hidden>Скачать APK с GitHub</button>
+    <button class="outline" id="check">Проверить обновления</button>
+  </div>`)
+  const version = $('#version')
+  const status = $('#update-status')
+  const download = $('#download')
+  const check = $('#check')
+  api('version').then((value) => { version.textContent = 'Рацион · версия ' + value }).catch(showError)
+
+  function display(info) {
+    download.hidden = !info.download
+    if (info.download) {
+      status.textContent = 'Доступна версия ' + info.latest + '. Установите APK поверх текущего приложения, чтобы сохранить дневник.'
+      download.onclick = async () => {
+        try {
+          if (window.__TAURI__) {
+            await window.__TAURI__.core.invoke('plugin:opener|open_url', { url: info.download })
+          } else {
+            window.open(info.download, '_blank', 'noopener')
+          }
+        } catch {
+          showError(Error('Не удалось открыть ссылку. Проверьте браузер на устройстве.'))
+        }
+      }
+    } else {
+      status.textContent = info.latest ? 'Новых версий для установки нет.' : 'На GitHub пока нет доступных выпусков.'
+    }
+  }
+
+  check.onclick = async () => {
+    check.disabled = true
+    status.textContent = 'Проверяем GitHub Releases…'
+    try {
+      display(await checkUpdates())
+    } catch (error) {
+      status.textContent = error.message
+    } finally {
+      check.disabled = false
+    }
+  }
+  if (updateInfo) display(updateInfo)
+  else check.click()
+}
+
+updateButton.onclick = showUpdates
 
 $('#close').onclick = () => dialog.close()
 dialog.onclose = () => content.replaceChildren()
@@ -615,7 +646,6 @@ $('#journal').onclick = () => {
 }
 $('#history').onclick = () => history()
 $('#goals').onclick = () => goals()
-$('#account').onclick = () => auth()
 $('#add').onclick = () => {
   const hour = new Date().getHours()
   search(hour < 11 ? 'breakfast' : hour < 16 ? 'lunch' : hour < 21 ? 'dinner' : 'snack')
@@ -629,15 +659,15 @@ $('#meals').onclick = (event) => {
 }
 
 async function refresh() {
-  if ((account && document.hidden) || dialog.open) return
+  if ((day && document.hidden) || dialog.open) return
   const version = requestID
   try {
-    const user = await api('session', 'POST')
+    const saved = await api('goals')
     if (version !== requestID || dialog.open) return
     const currentDay = today()
     const key = date === lastToday ? currentDay : date
     lastToday = currentDay
-    account = user
+    settings = saved
     await loadDay(key)
   } catch (error) {
     showError(error)
@@ -645,6 +675,7 @@ async function refresh() {
 }
 
 await refresh()
+checkUpdates().catch(() => {})
 document.addEventListener('visibilitychange', refresh)
 setInterval(() => {
   if (lastToday !== today()) refresh()

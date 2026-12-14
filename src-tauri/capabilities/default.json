@@ -1,0 +1,14 @@
+{
+  "identifier": "main",
+  "windows": ["main"],
+  "permissions": [
+    {
+      "identifier": "opener:allow-open-url",
+      "allow": [
+        {"url": "https://github.com/Rulunchic/calorie-tracker/releases/download/**"},
+        {"url": "https://world.openfoodfacts.org/**"},
+        {"url": "https://opendatacommons.org/**"}
+      ]
+    }
+  ]
+}

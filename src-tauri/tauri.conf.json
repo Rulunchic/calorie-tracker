@@ -1,0 +1,21 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Рацион",
+  "identifier": "app.rulunchic.ration",
+  "build": {
+    "frontendDist": "../web"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      { "title": "Рацион", "width": 420, "height": 850 }
+    ],
+    "security": {
+      "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval'; media-src 'self' blob:"
+    }
+  },
+  "bundle": {
+    "icon": ["icons/icon.png"],
+    "android": { "minSdkVersion": 24 }
+  }
+}

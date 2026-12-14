@@ -1,7 +1,9 @@
 package main
 
 import (
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"math"
 	"net/http"
 )
@@ -31,7 +33,7 @@ func (p Profile) targets() (Nutrition, error) {
 	return Nutrition{kcal, math.Round(kcal * 0.25 / 4), math.Round(kcal * 0.30 / 9), math.Round(kcal * 0.45 / 4)}, nil
 }
 
-func calculate(_ http.ResponseWriter, r *http.Request, _ int64) (any, error) {
+func calculate(r *http.Request) (any, error) {
 	var p Profile
 	if err := decode(r, &p); err != nil {
 		return nil, err
@@ -39,7 +41,7 @@ func calculate(_ http.ResponseWriter, r *http.Request, _ int64) (any, error) {
 	return p.targets()
 }
 
-func (a *app) saveGoals(_ http.ResponseWriter, r *http.Request, id int64) (any, error) {
+func (a *app) saveGoals(r *http.Request) (any, error) {
 	var settings Settings
 	if err := decode(r, &settings); err != nil {
 		return nil, err
@@ -57,6 +59,18 @@ func (a *app) saveGoals(_ http.ResponseWriter, r *http.Request, id int64) (any, 
 	if err != nil {
 		return nil, err
 	}
-	_, err = a.db.Exec("UPDATE users SET settings=? WHERE id=?", string(data), id)
+	_, err = a.db.Exec("INSERT INTO settings (id,data) VALUES (1,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data", string(data))
 	return settings, err
+}
+
+func (a *app) goals() (any, error) {
+	var data string
+	err := a.db.QueryRow("SELECT data FROM settings WHERE id=1").Scan(&data)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return json.RawMessage(data), nil
 }

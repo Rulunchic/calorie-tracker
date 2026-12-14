@@ -2,59 +2,78 @@ package main
 
 import (
 	"encoding/json"
-	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 )
 
-func TestDiaryOwnershipAndPortions(t *testing.T) {
-	db, err := openStore(":memory:")
+func TestLocalDiary(t *testing.T) {
+	path := t.TempDir() + "/test.db"
+	db, err := openStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
-	routes := (&app{db: db}).routes()
-	request := func(cookie *http.Cookie, method, path, body string, status int) *httptest.ResponseRecorder {
+	a := app{db: db}
+	defer func() { a.db.Close() }()
+	request := func(method, path, body string, want int) []byte {
 		t.Helper()
-		req := httptest.NewRequest(method, "/api/"+path, strings.NewReader(body))
-		if cookie != nil {
-			req.AddCookie(cookie)
+		status, data := a.response(httptest.NewRequest(method, "/api/"+path, strings.NewReader(body)))
+		if status != want {
+			t.Fatalf("%s %s: %d %s", method, path, status, data)
 		}
-		res := httptest.NewRecorder()
-		routes.ServeHTTP(res, req)
-		if res.Code != status {
-			t.Fatalf("%s %s: %d %s", method, path, res.Code, res.Body)
-		}
-		return res
+		return data
 	}
-	one := request(nil, "POST", "session", "", 200).Result().Cookies()[0]
-	other := request(nil, "POST", "session", "", 200).Result().Cookies()[0]
-	portion := `{"date":"2026-03-01","meal":"lunch","name":"Каша","grams":152.5,
-        "per100":{"calories":120,"protein":5,"fat":4,"carbs":16}}`
-	request(one, "POST", "entries", portion, 200)
-	request(one, "POST", "entries", portion, 200)
-	account := `{"login":"проверка","password":"testing-password"}`
-	request(one, "POST", "register", account, 200)
-	request(other, "DELETE", "entries/1", "", 404)
-	request(other, "PUT", "entries/1", portion, 404)
-	const path = "diary?date=2026-03-01"
-	request(one, "GET", path, "", 401)
-	check := func(cookie *http.Cookie, path string, want Nutrition) {
+	const day = "diary?date=2026-03-01"
+	check := func(want Nutrition) {
 		t.Helper()
-		var day struct{ Total Nutrition }
-		res := request(cookie, "GET", path, "", 200)
-		if err := json.Unmarshal(res.Body.Bytes(), &day); err != nil {
+		var got struct{ Total Nutrition }
+		if err := json.Unmarshal(request("GET", day, "", 200), &got); err != nil {
 			t.Fatal(err)
 		}
-		if day.Total != want {
-			t.Errorf("got %+v, want %+v", day.Total, want)
+		if got.Total != want {
+			t.Errorf("got %+v, want %+v", got.Total, want)
 		}
 	}
-	check(other, path, Nutrition{})
-	active := request(other, "POST", "login", account, 200).Result().Cookies()[0]
-	check(active, path, Nutrition{366, 15.25, 12.2, 48.8})
-	check(active, "diary?date=2026-03-02", Nutrition{})
+	check(Nutrition{})
+	const portion = `{"date":"2026-03-01","meal":"lunch","name":"Каша","grams":152.5,
+        "per100":{"calories":120,"protein":5,"fat":4,"carbs":16}}`
+	request("POST", "entries", portion, 200)
+	request("POST", "entries", portion, 200)
+	const goals = `{"goals":{"calories":2200,"protein":130,"fat":60,"carbs":260}}`
+	request("PUT", "goals", goals, 200)
+	db.Close()
+	a.db, err = openStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(Nutrition{366, 15.25, 12.2, 48.8})
+	if !strings.Contains(string(request("GET", "goals", "", 200)), "2200") {
+		t.Fatal("missing goals")
+	}
+	request("PUT", "entries/1", strings.Replace(portion, "152.5", "200", 1), 200)
+	request("DELETE", "entries/2", "", 200)
+	check(Nutrition{240, 10, 8, 32})
+	if !strings.Contains(string(request("GET", "history?month=2026-03", "", 200)), "2026-03-01") {
+		t.Fatal("missing history")
+	}
+	request("POST", "session", "", 404)
+}
+
+func TestRelease(t *testing.T) {
+	var rel release
+	err := json.Unmarshal([]byte(`{"tag_name":"v1.10.0","assets":[{"name":"ration.apk","state":"uploaded"}]}`), &rel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := rel.available().Download; got != "https://github.com/"+repository+"/releases/download/v1.10.0/ration.apk" {
+		t.Fatal(got)
+	}
+	for _, tag := range []string{"v0.9.9", "v1.0.0", "v1.0.1-alpha", "nightly"} {
+		rel.Tag = tag
+		if rel.available().Download != "" {
+			t.Fatal(tag)
+		}
+	}
 }
 
 func TestCatalogMissingValues(t *testing.T) {

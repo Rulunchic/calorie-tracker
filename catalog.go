@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"math"
@@ -21,7 +22,7 @@ type catalog struct {
 	expires time.Time
 }
 
-func (c *catalog) search(_ http.ResponseWriter, r *http.Request, _ int64) (any, error) {
+func (c *catalog) search(r *http.Request) (any, error) {
 	query := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("q")))
 	if n := utf8.RuneCountInString(query); n < 2 || n > 100 {
 		return nil, invalid("Введите от 2 до 100 символов")
@@ -101,6 +102,7 @@ func russianName(candidates ...string) string {
 }
 
 type catalogProduct struct {
+	Code       string      `json:"code"`
 	Name       string      `json:"product_name"`
 	Russian    string      `json:"product_name_ru"`
 	Generic    string      `json:"generic_name_ru"`
@@ -183,26 +185,46 @@ func (p catalogProduct) grams() float64 {
 
 var retailCode = regexp.MustCompile(`^(?:[0-9]{8}|[0-9]{12,14})$`)
 
-func lookupProduct(_ http.ResponseWriter, r *http.Request, _ int64) (any, error) {
-	code := r.PathValue("code")
+func productByCode(r *http.Request, code string) (catalogProduct, error) {
+	const fields = "code,product_name_ru,generic_name_ru,product_name,categories_tags_ru,quantity,product_quantity,product_quantity_unit,nutriments"
+	var response struct {
+		Status  int            `json:"status"`
+		Product catalogProduct `json:"product"`
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 3500*time.Millisecond)
+	defer cancel()
+	endpoint := "https://world.openfoodfacts.org/api/v2/product/" + code + ".json?fields=" + fields
+	err := readCatalog(r.WithContext(ctx), endpoint, &response)
+	if err == nil && response.Status == 1 {
+		return response.Product, nil
+	}
+
+	// The catalog's separate search index can still resolve a barcode during API outages.
+	var result struct {
+		Hits []catalogProduct `json:"hits"`
+	}
+	endpoint = "https://search.openfoodfacts.org/search?q=code%3A" + code + "&page_size=1&fields=" + fields
+	if err := readCatalog(r, endpoint, &result); err != nil {
+		return catalogProduct{}, err
+	}
+	if len(result.Hits) == 1 && result.Hits[0].Code == code {
+		return result.Hits[0], nil
+	}
+	return catalogProduct{}, failure{404, "В каталоге нет продукта с таким кодом. Введите данные вручную."}
+}
+
+func lookupProduct(r *http.Request) (any, error) {
+	code := r.PathValue("id")
 	if !retailCode.MatchString(code) {
 		return nil, invalid("Проверьте цифры штрихкода")
 	}
 	if len(code) == 14 && code[0] == '0' {
 		code = code[1:]
 	}
-	endpoint := "https://world.openfoodfacts.org/api/v2/product/" + code + ".json?fields=product_name_ru,generic_name_ru,product_name,categories_tags_ru,quantity,product_quantity,product_quantity_unit,nutriments"
-	var response struct {
-		Status  int            `json:"status"`
-		Product catalogProduct `json:"product"`
-	}
-	if err := readCatalog(r, endpoint, &response); err != nil {
+	p, err := productByCode(r, code)
+	if err != nil {
 		return nil, err
 	}
-	if response.Status != 1 {
-		return nil, failure{404, "В каталоге нет продукта с таким кодом. Введите данные вручную."}
-	}
-	p := response.Product
 	name := russianName(p.Russian, p.Name, p.Generic)
 	fromCategory := false
 	for i := len(p.Categories) - 1; i >= 0 && name == ""; i-- {
