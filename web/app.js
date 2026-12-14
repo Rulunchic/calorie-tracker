@@ -1,3 +1,6 @@
+import { normalize, suggestions } from './foods.js'
+import { scanPhoto, scanVideo } from './scanner.js'
+
 const $ = (selector) => document.querySelector(selector)
 const dialog = $('dialog')
 const content = $('#content')
@@ -259,43 +262,161 @@ function search(meal, query = '') {
     'Добавить блюдо',
     `<div class="stack">
     <form class="row search">
-      <input type="search" required minlength="2" maxlength="100" name="query" placeholder="Найти продукт или блюдо" aria-label="Поиск по каталогу" value="${escapeHTML(query)}">
+      <input type="search" required maxlength="100" name="query" placeholder="Найти продукт или блюдо" aria-label="Поиск по каталогу" autocomplete="off" value="${escapeHTML(query)}">
       <button type="submit" class="primary" aria-label="Найти">${icon('Search')}</button>
     </form>
-    <button class="outline" id="manual">${icon('Pencil')}Ввести вручную</button>
+    <div class="fields search-actions">
+      <button class="outline" id="scan">${icon('ScanLine')}Сканировать</button>
+      <button class="outline" id="manual">${icon('Pencil')}Вручную</button>
+    </div>
     <div id="matches" aria-live="polite"></div>
-    <p class="hint">КБЖУ на 100 г из <a href="https://world.openfoodfacts.org/" target="_blank" rel="noopener">Open Food Facts</a> · <a href="https://opendatacommons.org/licenses/odbl/1-0/" target="_blank" rel="noopener">ODbL</a></p>
+    <p class="hint">КБЖУ на 100 г · Средние значения и данные <a href="https://world.openfoodfacts.org/" target="_blank" rel="noopener">Open Food Facts</a> (<a href="https://opendatacommons.org/licenses/odbl/1-0/" target="_blank" rel="noopener">ODbL</a>)</p>
   </div>`,
   )
   const input = $('input[name=query]')
-  $('#manual').onclick = () => editFood(meal, { name: input.value.trim() })
-  input.focus()
-  onSubmit(async (form) => {
-    const list = $('#matches')
-    const term = input.value.trim()
-    list.innerHTML = '<p class="hint">Ищем в каталоге…</p>'
-    try {
-      const matches = await api('search?q=' + encodeURIComponent(term))
-      if (!form.isConnected) return
-      list.innerHTML =
-        matches
-          .map(
-            (item, index) =>
-              `<button class="choice" data-index="${index}">
-          <span>${escapeHTML(item.name)}<small>${number(item.per100.calories)} ккал · ${shortValues(item.per100)}</small></span>${icon('ChevronRight')}
-        </button>`,
-          )
-          .join('') ||
-        '<p class="hint">Ничего не найдено с полными КБЖУ. Уточните запрос или введите данные вручную.</p>'
-      list.onclick = (event) => {
-        const row = event.target.closest('button')
-        if (row) editFood(meal, matches[row.dataset.index])
-      }
-    } catch (error) {
-      list.innerHTML = ''
-      throw error
+  const list = $('#matches')
+  const manual = () => editFood(meal, { name: input.value.trim() })
+  $('#manual').onclick = manual
+  $('#scan').onclick = () => scanner(meal, input.value)
+  let timer
+  let version = 0
+
+  function renderMatches(items, hint = '') {
+    list.innerHTML =
+      items
+        .map(
+          (item, index) =>
+            `<button class="choice" data-index="${index}">
+        <span>${escapeHTML(item.name)}<small>${number(item.per100.calories)} ккал · ${shortValues(item.per100)}</small></span>${icon('ChevronRight')}
+      </button>`,
+        )
+        .join('') + (hint ? '<p class="hint">' + escapeHTML(hint) + '</p>' : '')
+    list.onclick = (event) => {
+      const row = event.target.closest('button')
+      if (row) editFood(meal, items[row.dataset.index])
     }
-  })
+  }
+
+  function update(immediate = false) {
+    clearTimeout(timer)
+    const current = ++version
+    const term = input.value.trim()
+    const local = suggestions(term)
+    list.scrollTop = 0
+    renderMatches(local)
+    if (!term || term.length < (immediate ? 2 : 3)) return
+    const lookup = async () => {
+      if (!input.isConnected || version !== current) return
+      if (!local.length) renderMatches([], 'Ищем в каталоге…')
+      try {
+        const matches = await api('search?q=' + encodeURIComponent(term))
+        if (!input.isConnected || version !== current) return
+        const seen = new Set(local.map((food) => normalize(food.name)))
+        const items = local.concat(matches.filter((food) => !seen.has(normalize(food.name))))
+        renderMatches(items, items.length ? '' : 'Блюдо не найдено. Уточните запрос или введите данные вручную.')
+      } catch (error) {
+        if (input.isConnected && version === current) renderMatches(local, error.message)
+      }
+    }
+    if (immediate) lookup()
+    else timer = setTimeout(lookup, 500)
+  }
+  input.oninput = () => update()
+  input.form.onsubmit = (event) => {
+    event.preventDefault()
+    input.blur()
+    update(true)
+  }
+  input.focus()
+  update()
+}
+
+function scanner(meal, query) {
+  const live = Boolean(navigator.mediaDevices?.getUserMedia && window.isSecureContext)
+  open(
+    'Сканировать код',
+    `<div class="stack">
+    <p class="hint">Снимите QR-код, код маркировки или штрихкод целиком. Если QR-код ведёт на сайт, используйте штрихкод рядом с цифрами.</p>
+    <video id="camera" muted playsinline hidden></video>
+    <button id="take" class="primary">${icon('Camera')}${live ? 'Включить камеру' : 'Сфотографировать код'}</button>
+    <input id="photo" type="file" accept="image/*" capture="environment" hidden>
+    <input id="gallery" type="file" accept="image/*" hidden>
+    <button id="upload" class="outline">${icon('Image')}Выбрать фото</button>
+    <form class="row search">
+      <input name="code" type="text" inputmode="numeric" pattern="[0-9]{8}|[0-9]{12,14}" required maxlength="14" placeholder="Цифры штрихкода" title="Введите 8, 12, 13 или 14 цифр" aria-label="Цифры штрихкода">
+      <button type="submit" class="primary" aria-label="Найти по коду">${icon('Search')}</button>
+    </form>
+    <p class="hint" id="scan-state" role="status" hidden></p>
+    <button id="back" class="text-btn">${icon('ArrowLeft')}К поиску</button>
+  </div>`,
+  )
+  const video = $('#camera')
+  const state = $('#scan-state')
+  const take = $('#take')
+  const form = $('dialog form')
+  const controller = new AbortController()
+  const { signal } = controller
+  const stop = () => controller.abort()
+  dialog.addEventListener('close', stop, { once: true, signal })
+  $('#back').onclick = () => {
+    stop()
+    search(meal, query)
+  }
+  let busy = false
+  async function read(getLabel, message) {
+    if (busy) return
+    busy = true
+    $('#form-error').hidden = true
+    state.hidden = false
+    state.textContent = message
+    const actions = [take, $('#upload'), form.querySelector('button')]
+    actions.forEach((button) => (button.disabled = true))
+    try {
+      const label = await getLabel()
+      if (signal.aborted) return
+      let food = label
+      if (label.code) {
+        state.textContent = 'Ищем продукт по коду…'
+        form.elements.code.value = label.code
+        food = await api('product/' + label.code)
+      }
+      if (signal.aborted) return
+      stop()
+      editFood(meal, { ...food, grams: label.grams || food.grams || '', scanned: true })
+    } catch (error) {
+      if (!signal.aborted) showError(error)
+    } finally {
+      actions.forEach((button) => (button.disabled = false))
+      state.hidden = true
+      busy = false
+    }
+  }
+  take.onclick = () => {
+    if (live) read(() => scanVideo(video, signal), 'Наведите камеру на код')
+    else $('#photo').click()
+  }
+  $('#upload').onclick = () => $('#gallery').click()
+  for (const input of [$('#gallery'), $('#photo')]) {
+    input.onchange = () => {
+      const file = input.files[0]
+      input.value = ''
+      if (file) read(() => scanPhoto(file), 'Распознаём код…')
+    }
+  }
+  form.onsubmit = (event) => {
+    event.preventDefault()
+    read(() => ({ code: form.elements.code.value }), 'Ищем продукт…')
+  }
+}
+
+function scanHint(item) {
+  if (!item.scanned) return ''
+  const weight = item.grams
+    ? 'Указан вес упаковки. Проверьте вес своей порции.'
+    : 'Вес в граммах неизвестен. Укажите вес порции.'
+  const name = item.category ? 'Подставлена категория продукта. Уточните название. ' : ''
+  const missing = !item.name || Object.keys(item.per100).length < 4 ? ' Дополните пустые поля по этикетке.' : ''
+  return '<p class="panel">' + name + weight + missing + '</p>'
 }
 
 function editFood(meal, item) {
@@ -303,6 +424,7 @@ function editFood(meal, item) {
   open(
     editing ? 'Изменить блюдо' : 'Новое блюдо',
     `<form>
+    ${scanHint(item)}
     <label>Название<input name="food" required maxlength="140" value="${escapeHTML(item.name)}" placeholder="Например, омлет"></label>
     <div class="fields">
       ${select('meal', 'Приём пищи', Object.fromEntries(Object.entries(meals).map(([k, v]) => [k, v[0]])), meal)}

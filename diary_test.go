@@ -62,8 +62,38 @@ func TestCatalogMissingValues(t *testing.T) {
        {"product_name":"Неполные данные","nutriments":{"energy-kcal_100g":57}},
        {"product_name":"Яблоко","nutriments":{"energy-kcal_100g":52,"proteins_100g":0.299999997,"fat_100g":0,"carbohydrates_100g":12}}
     ]}`
-	foods, err := parseFoods(strings.NewReader(data))
-	if err != nil || len(foods) != 1 || foods[0].Per100 != (Nutrition{52, 0.3, 0, 12}) {
-		t.Fatalf("foods=%v, error=%v", foods, err)
+	var result struct{ Hits []catalogProduct }
+	if err := json.Unmarshal([]byte(data), &result); err != nil {
+		t.Fatal(err)
+	}
+	foods := searchResults(result.Hits)
+	if len(foods) != 1 || foods[0].Per100 != (Nutrition{52, 0.3, 0, 12}) {
+		t.Fatalf("foods=%v", foods)
+	}
+}
+
+func TestRussianLabels(t *testing.T) {
+	if name := russianName("Kartoschka", "Тістечка бісквіт картошка", "Сырок Fresh", "Пирожное «Картошка»"); name != "Пирожное «Картошка»" {
+		t.Fatal(name)
+	}
+	if name := russianName("Творог 5%", "Творог"); name != "Творог 5%" {
+		t.Fatal(name)
+	}
+}
+
+func TestPackageWeight(t *testing.T) {
+	for _, test := range []struct {
+		product catalogProduct
+		want    float64
+	}{
+		{catalogProduct{Quantity: "0,25 кг"}, 250},
+		{catalogProduct{Quantity: "125g"}, 125},
+		{catalogProduct{Amount: "350", Unit: "g"}, 350},
+		{catalogProduct{Amount: "330", Unit: "ml", Quantity: "330 мл"}, 0},
+		{catalogProduct{Quantity: "2 x 50 g"}, 0},
+	} {
+		if got := test.product.grams(); got != test.want {
+			t.Errorf("%+v: got %g, want %g", test.product, got, test.want)
+		}
 	}
 }

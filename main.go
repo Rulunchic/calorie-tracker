@@ -117,6 +117,7 @@ func (a *app) routes() http.Handler {
 	api("PUT /api/entries/{id}", a.saveEntry)
 	api("DELETE /api/entries/{id}", a.deleteEntry)
 	api("GET /api/search", a.catalog.search)
+	api("GET /api/product/{code}", lookupProduct)
 	web, _ := fs.Sub(files, "web")
 	mux.Handle("GET /", http.FileServerFS(web))
 	return http.NewCrossOriginProtection().Handler(mux)

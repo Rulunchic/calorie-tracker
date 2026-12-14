@@ -6,6 +6,8 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -44,68 +46,168 @@ func (c *catalog) search(_ http.ResponseWriter, r *http.Request, _ int64) (any, 
 	c.recent = append(c.recent, now)
 	c.mu.Unlock()
 
-	endpoint := "https://search.openfoodfacts.org/search?q=" + url.QueryEscape(query) + "&page_size=24&fields=code,product_name,nutriments,brands"
-	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, endpoint, nil)
-	if err != nil {
+	endpoint := "https://search.openfoodfacts.org/search?q=" + url.QueryEscape(query) + "&page_size=40&fields=product_name_ru,generic_name_ru,product_name,nutriments"
+	var result struct {
+		Hits []catalogProduct `json:"hits"`
+	}
+	if err := readCatalog(r, endpoint, &result); err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", "Ration/1.0 (personal food diary)")
-	client := http.Client{Timeout: 10 * time.Second}
-	unavailable := failure{502, "Каталог временно недоступен. Попробуйте ещё раз или введите КБЖУ вручную."}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, unavailable
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		return nil, unavailable
-	}
-	foods, err := parseFoods(resp.Body)
-	if err != nil {
-		return nil, unavailable
-	}
+	foods := searchResults(result.Hits)
 	c.mu.Lock()
 	c.cache[query] = foods
 	c.mu.Unlock()
 	return foods, nil
 }
 
-func parseFoods(body io.Reader) ([]Food, error) {
-	var result struct {
-		Hits []struct {
-			Name   string              `json:"product_name"`
-			Brands []string            `json:"brands"`
-			Values map[string]*float64 `json:"nutriments"`
-		} `json:"hits"`
+func readCatalog(r *http.Request, endpoint string, result any) error {
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, endpoint, nil)
+	if err != nil {
+		return err
 	}
-	if err := json.NewDecoder(io.LimitReader(body, 2<<20)).Decode(&result); err != nil {
-		return nil, err
+	req.Header.Set("User-Agent", "Ration/1.0 (personal food diary)")
+	client := http.Client{Timeout: 10 * time.Second}
+	unavailable := failure{502, "Каталог временно недоступен. Попробуйте ещё раз или введите КБЖУ вручную."}
+	resp, err := client.Do(req)
+	if err != nil {
+		return unavailable
 	}
-	foods := []Food{}
-	seen := make(map[Food]bool)
-	for _, hit := range result.Hits {
-		values := hit.Values
-		kcal, p, f, c := values["energy-kcal_100g"], values["proteins_100g"], values["fat_100g"], values["carbohydrates_100g"]
-		name := strings.TrimSpace(hit.Name)
-		if name == "" || kcal == nil || p == nil || f == nil || c == nil {
-			continue
-		}
-		if len(hit.Brands) > 0 {
-			brand := strings.TrimPrefix(hit.Brands[0], "xx:")
-			if !strings.Contains(strings.ToLower(name), strings.ToLower(brand)) {
-				name += " · " + brand
-			}
-		}
-		food := Food{name, Nutrition{catalogValue(*kcal), catalogValue(*p), catalogValue(*f), catalogValue(*c)}}
-		if food.valid() && !seen[food] {
-			foods = append(foods, food)
-			seen[food] = true
-		}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return failure{404, "Продукт не найден. Попробуйте другой код или введите данные вручную."}
 	}
-	return foods, nil
+	if resp.StatusCode != 200 {
+		return unavailable
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(result); err != nil {
+		return unavailable
+	}
+	return nil
 }
 
-// Remove floating-point artifacts in the source before showing editable values.
-func catalogValue(v float64) float64 {
-	return math.Round(v*10000) / 10000
+// The catalog often labels Russian product names as English. Check the actual
+// label, preferring the Russian translation over the default one.
+var russianLabel = regexp.MustCompile(`^[А-Яа-яЁё0-9 %.,:()«»"'+/–—-]+$`)
+var russianLetter = regexp.MustCompile(`[А-Яа-яЁё]`)
+
+func russianName(candidates ...string) string {
+	for _, value := range candidates {
+		name := strings.Join(strings.Fields(value), " ")
+		if utf8.RuneCountInString(name) <= 140 && russianLabel.MatchString(name) && russianLetter.MatchString(name) {
+			return name
+		}
+	}
+	return ""
+}
+
+type catalogProduct struct {
+	Name       string      `json:"product_name"`
+	Russian    string      `json:"product_name_ru"`
+	Generic    string      `json:"generic_name_ru"`
+	Categories []string    `json:"categories_tags_ru"`
+	Quantity   string      `json:"quantity"`
+	Amount     json.Number `json:"product_quantity"`
+	Unit       string      `json:"product_quantity_unit"`
+	Values     struct {
+		Calories *float64 `json:"energy-kcal_100g"`
+		Protein  *float64 `json:"proteins_100g"`
+		Fat      *float64 `json:"fat_100g"`
+		Carbs    *float64 `json:"carbohydrates_100g"`
+	} `json:"nutriments"`
+}
+
+func (p catalogProduct) nutrition() map[string]float64 {
+	values := make(map[string]float64)
+	// Keep missing fields blank and retain actual zeros.
+	fields := map[string]*float64{
+		"calories": p.Values.Calories,
+		"protein":  p.Values.Protein,
+		"fat":      p.Values.Fat,
+		"carbs":    p.Values.Carbs,
+	}
+	for key, v := range fields {
+		if v == nil || *v < 0 || *v > 1000 || (key != "calories" && *v > 100) {
+			continue
+		}
+		values[key] = math.Round(*v*10000) / 10000
+	}
+	return values
+}
+
+func searchResults(hits []catalogProduct) []Food {
+	foods := []Food{}
+	seen := make(map[string]bool)
+	for _, hit := range hits {
+		name := russianName(hit.Russian, hit.Name, hit.Generic)
+		key := strings.ToLower(name)
+		if name == "" || seen[key] {
+			continue
+		}
+		n := hit.nutrition()
+		if len(n) != 4 {
+			continue
+		}
+		food := Food{name, Nutrition{n["calories"], n["protein"], n["fat"], n["carbs"]}}
+		if food.valid() {
+			foods = append(foods, food)
+			seen[key] = true
+		}
+	}
+	return foods
+}
+
+var weightPattern = regexp.MustCompile(`(?i)^([0-9]+(?:[.,][0-9]+)?)\s*(kg|кг|g|г|гр)\.?(?:\s*℮|\s*e)?$`)
+
+func (p catalogProduct) grams() float64 {
+	// Open Food Facts normalizes product_quantity to grams or millilitres.
+	// Only use it when the product has a mass unit.
+	var grams float64
+	switch strings.ToLower(p.Unit) {
+	case "g", "г", "kg", "кг":
+		grams, _ = p.Amount.Float64()
+	}
+	if grams == 0 {
+		match := weightPattern.FindStringSubmatch(strings.Join(strings.Fields(p.Quantity), " "))
+		if match != nil {
+			grams, _ = strconv.ParseFloat(strings.ReplaceAll(match[1], ",", "."), 64)
+			if strings.EqualFold(match[2], "kg") || strings.EqualFold(match[2], "кг") {
+				grams *= 1000
+			}
+		}
+	}
+	if grams < 0.01 || grams > 10000 {
+		return 0
+	}
+	return math.Round(grams*1000) / 1000
+}
+
+var retailCode = regexp.MustCompile(`^(?:[0-9]{8}|[0-9]{12,14})$`)
+
+func lookupProduct(_ http.ResponseWriter, r *http.Request, _ int64) (any, error) {
+	code := r.PathValue("code")
+	if !retailCode.MatchString(code) {
+		return nil, invalid("Проверьте цифры штрихкода")
+	}
+	if len(code) == 14 && code[0] == '0' {
+		code = code[1:]
+	}
+	endpoint := "https://world.openfoodfacts.org/api/v2/product/" + code + ".json?fields=product_name_ru,generic_name_ru,product_name,categories_tags_ru,quantity,product_quantity,product_quantity_unit,nutriments"
+	var response struct {
+		Status  int            `json:"status"`
+		Product catalogProduct `json:"product"`
+	}
+	if err := readCatalog(r, endpoint, &response); err != nil {
+		return nil, err
+	}
+	if response.Status != 1 {
+		return nil, failure{404, "В каталоге нет продукта с таким кодом. Введите данные вручную."}
+	}
+	p := response.Product
+	name := russianName(p.Russian, p.Name, p.Generic)
+	fromCategory := false
+	for i := len(p.Categories) - 1; i >= 0 && name == ""; i-- {
+		name = russianName(p.Categories[i])
+		fromCategory = name != ""
+	}
+	return map[string]any{"name": name, "category": fromCategory, "grams": p.grams(), "per100": p.nutrition()}, nil
 }

@@ -143,7 +143,16 @@ input:focus,select:focus { border-color: var(--green); box-shadow: 0 0 0 3px #32
 .tabs button { flex: 1; padding: 9px; border-radius: 9px; font-size: 14px; color: #667168 }
 .tabs button.active { background: white; box-shadow: 0 1px 5px #20352112; color: var(--green) }
 .search button { flex: 0 0 46px !important; height: 46px }
+.search-actions { gap: 8px }
+.search-actions button { padding: 11px 6px; border-radius: 12px; font-size: 13px; gap: 6px }
+.search-actions #scan { background: var(--soft); border-color: var(--soft); color: var(--green) }
+#camera { display: block; width: 100%; max-height: 34dvh; border-radius: 13px; background: var(--ink) }
+#scan-state { text-align: center; color: var(--green) }
 #matches { max-height: 36vh; overflow-y: auto }
+#matches .choice { gap: 14px }
+#matches .choice:first-child { border-top: 0; padding-top: 2px }
+#matches .choice svg { color: var(--muted); width: 17px }
+#matches .choice small { line-height: 1.6 }
 #matches:empty { display: none }
 .text-btn { justify-self: center; font-size: 14px; color: var(--green) }
 #form-error,#error { color: #973d29; background: #fff1ed; border-radius: 12px; padding: 12px; font-size: 14px; margin: 12px 0 }
