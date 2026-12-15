@@ -577,23 +577,61 @@ async function checkUpdates() {
 }
 
 function showUpdates() {
+  const nativeUpdater = Boolean(window.RationUpdater?.install)
   open('Обновления', `<div class="stack">
     <p id="version"></p>
     <p class="hint" id="update-status" role="status"></p>
-    <button class="primary" id="download" hidden>Скачать APK с GitHub</button>
+    <div class="track" id="update-track" hidden><div id="update-bar" style="width:0%"></div></div>
+    <button class="primary" id="download" hidden>${nativeUpdater ? 'Установить обновление' : 'Скачать APK с GitHub'}</button>
     <button class="outline" id="check">Проверить обновления</button>
   </div>`)
   const version = $('#version')
   const status = $('#update-status')
+  const track = $('#update-track')
+  const bar = $('#update-bar')
   const download = $('#download')
   const check = $('#check')
   api('version').then((value) => { version.textContent = 'Рацион · версия ' + value }).catch(showError)
 
+  window.__rationUpdateStatus = (state, detail) => {
+    if (!status.isConnected) return
+    if (state === 'downloading') {
+      download.disabled = true
+      check.disabled = true
+      track.hidden = false
+      const pct = Number(detail) || 0
+      bar.style.width = pct + '%'
+      status.textContent = `Загружаем обновление… ${pct}%`
+    } else if (state === 'permission') {
+      track.hidden = true
+      download.disabled = false
+      check.disabled = false
+      status.textContent = 'Разрешите установку для «Рациона» — обновление продолжится автоматически.'
+    } else if (state === 'installing') {
+      bar.style.width = '100%'
+      download.disabled = false
+      check.disabled = false
+      status.textContent = 'Подтвердите установку обновления в системном окне Android.'
+    } else if (state === 'error') {
+      track.hidden = true
+      download.disabled = false
+      check.disabled = false
+      showError(Error(detail || 'Не удалось установить обновление.'))
+    }
+  }
+
   function display(info) {
     download.hidden = !info.download
     if (info.download) {
-      status.textContent = 'Доступна версия ' + info.latest + '. Установите APK поверх текущего приложения, чтобы сохранить дневник.'
+      status.textContent = nativeUpdater
+        ? `Доступна версия ${info.latest}. Нажмите «Установить обновление» — приложение само загрузит новую версию и сохранит дневник.`
+        : `Доступна версия ${info.latest}. Установите APK поверх текущего приложения, чтобы сохранить дневник.`
       download.onclick = async () => {
+        $('#form-error').hidden = true
+        if (nativeUpdater) {
+          window.RationUpdater.install(info.download)
+          return
+        }
         try {
           if (window.__TAURI__) {
             await window.__TAURI__.core.invoke('plugin:opener|open_url', { url: info.download })
