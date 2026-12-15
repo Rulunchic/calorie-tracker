@@ -172,7 +172,7 @@ export function createPlanModal({ api, open, close, showError, notice, icon, esc
         <strong>Выбранный магазин</strong>
         ${escapeHTML(store.name)} — ${escapeHTML(storeLine)}${store.shopId ? ` (shopId ${escapeHTML(store.shopId)})` : ''}
       </div>
-      <button type="button" class="outline open-catalog">Открыть каталог этого Чижика на chizhik.club</button>
+      ${store.shopId ? '<button type="button" class="outline open-catalog">Открыть каталог этого Чижика на chizhik.club</button>' : ''}
       <form id="store-search-form" class="row search">
         <input name="q" type="search" placeholder="Город, адрес или ссылка chizhik.club" value="${escapeHTML(lastQuery)}" required minlength="2">
         <button type="submit" class="primary" aria-label="Найти магазины">${icon('Search')}</button>
@@ -213,11 +213,14 @@ export function createPlanModal({ api, open, close, showError, notice, icon, esc
 
     const source = state.priceSource || ''
     const status = state.priceStatus || ''
-    return `<p class="hint">План автоматически обновляет цены из настроенного источника. Если источник недоступен — используются последние сохранённые цены. Ручные значения остаются резервным вариантом.</p>
+    const shopHint = store.shopId
+      ? `Цены берутся для магазина с shopId ${escapeHTML(store.shopId)}.`
+      : 'Магазин без shopId: автообновление цен недоступно. Выберите магазин Чижика или введите цены вручную.'
+    return `<p class="hint">План обновляет цены из источника для выбранного магазина Чижика. Если источник недоступен — используются последние сохранённые цены. Ручные значения остаются резервным вариантом.</p>
       <form id="source-form" class="stack">
         <label>
-          Источник цен (HTTPS URL с JSON вида {"oats": 55})
-          <input id="price-source" type="url" placeholder="https://…/prices.json" value="${escapeHTML(source)}">
+          Источник цен (HTTPS URL с JSON вида {"oats": 55}; {shopId} заменяется на магазин)
+          <input id="price-source" type="url" placeholder="https://…/prices/{shopId}.json" value="${escapeHTML(source)}">
         </label>
         <div class="row">
           <button type="submit" class="primary">Сохранить и обновить цены</button>
@@ -225,7 +228,7 @@ export function createPlanModal({ api, open, close, showError, notice, icon, esc
         </div>
       </form>
       ${status ? `<p class="hint" id="source-status">${escapeHTML(status)}</p>` : ''}
-      <p class="hint">Для «${escapeHTML(store.address || store.name)}». Можно вручную скорректировать цены и сохранить — план пересчитается по ним.</p>
+      <p class="hint">${shopHint} Для «${escapeHTML(store.address || store.name)}». Можно вручную скорректировать цены и сохранить — план пересчитается по ним.</p>
       <button type="button" class="outline open-catalog">Посмотреть цены на chizhik.club</button>
       <form id="prices-form">
         <div class="scroll-list">${groupsHTML}</div>
@@ -383,8 +386,8 @@ export function createPlanModal({ api, open, close, showError, notice, icon, esc
         const submit = sourceForm.querySelector('[type=submit]')
         submit.disabled = true
         try {
-          state = await api('chizhik/source', 'PUT', { sourceUrl })
-          render()
+          await api('chizhik/source', 'PUT', { sourceUrl })
+          state = await api('chizhik')
           notice(sourceUrl ? 'Источник цен подключён, цены обновлены' : 'Автообновление отключено')
         } catch (error) {
           showError(error)

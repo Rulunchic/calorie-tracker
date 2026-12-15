@@ -43,6 +43,7 @@ func openStore(path string) (*sql.DB, error) {
         store_id TEXT NOT NULL,
         item_id TEXT NOT NULL,
         price REAL NOT NULL,
+        origin TEXT NOT NULL DEFAULT 'manual',
         PRIMARY KEY(store_id, item_id)
     );
     `)
@@ -50,6 +51,19 @@ func openStore(path string) (*sql.DB, error) {
 		db.Close()
 		return nil, err
 	}
+	var hasOrigin int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('chizhik_prices') WHERE name='origin'`).Scan(&hasOrigin); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if hasOrigin == 0 {
+		_, err = db.Exec(`ALTER TABLE chizhik_prices ADD COLUMN origin TEXT NOT NULL DEFAULT 'manual'`)
+		if err != nil {
+			db.Close()
+			return nil, err
+		}
+	}
+
 	return db, nil
 }
 

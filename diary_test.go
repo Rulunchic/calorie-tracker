@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -67,7 +68,7 @@ func TestRelease(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got := rel.available().Download; got != "https://github.com/"+repository+"/releases/download/v1.10.0/ration.apk" {
-		t.Fatal(got)
+		t.Fatalf("download=%q", got)
 	}
 	for _, tag := range []string{"v0.9.9", "v1.0.0", "v1.0.1-alpha", "nightly"} {
 		rel.Tag = tag
@@ -138,22 +139,38 @@ func TestChizhikPlanAndPrices(t *testing.T) {
 	}
 	priceServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"oats":48,"chicken_drum":199}`))
+		switch r.URL.Path {
+		case "/prices/42982.json":
+			_, _ = w.Write([]byte(`{"oats":48,"chicken_drum":199}`))
+		case "/prices/12345.json":
+			_, _ = w.Write([]byte(`{"oats":77}`))
+		default:
+			http.NotFound(w, r)
+		}
 	}))
 	defer priceServer.Close()
-	sourceRaw := call("PUT", "chizhik/source", `{"sourceUrl":"`+priceServer.URL+`"}`, 200)
-	if !strings.Contains(string(sourceRaw), `"updated":2`) {
+	sourceURL := priceServer.URL + "/prices/{shopId}.json"
+	call("PUT", "chizhik/store", `{"id":"chizhik:42982","shopId":"https://chizhik.club/catalog/?shopId=42982","name":"Чижик","address":"Добровольческая улица, 6","city":"Новосибирск"}`, 200)
+	sourceRaw := call("PUT", "chizhik/source", `{"sourceUrl":"`+sourceURL+`"}`, 200)
+	if !strings.Contains(string(sourceRaw), `"priceStatus":"Цены обновлены автоматически: 2 товаров для 42982."`) {
 		t.Fatalf("unexpected source response: %s", sourceRaw)
 	}
+	var sourceState struct {
+		PriceSource string `json:"priceSource"`
+	}
+	if err := json.Unmarshal(sourceRaw, &sourceState); err != nil {
+		t.Fatal(err)
+	}
+	if sourceState.PriceSource != sourceURL {
+		t.Fatalf("source not saved: %s", sourceRaw)
+	}
 	stateRaw := call("GET", "chizhik", "", 200)
-	if !strings.Contains(string(stateRaw), `"priceSource":"`+priceServer.URL+`"`) {
+	if !strings.Contains(string(stateRaw), `"priceSource":"`+sourceURL+`"`) {
 		t.Fatalf("source not saved: %s", stateRaw)
 	}
-
-	// Select a nearby store and customize a price for it.
-	call("PUT", "chizhik/store", `{"id":"osm:123","name":"Чижик","address":"ул. Шевченко 34/1","city":"Новосибирск"}`, 200)
-	call("PUT", "chizhik/prices", `{"prices":{"oats":55,"chicken_drum":249}}`, 200)
-
+	// Select another shop and ensure its own prices are fetched and stored separately.
+	call("PUT", "chizhik/store", `{"id":"chizhik:12345","shopId":"https://chizhik.club/catalog/?shopId=12345","name":"Чижик","address":"ул. Ленина, 1","city":"Новосибирск"}`, 200)
+	call("GET", "chizhik", "", 200)
 	raw := call("POST", "chizhik/plan", `{"budget":3000,"seed":0}`, 200)
 	var plan ChizhikPlan
 	if err := json.Unmarshal(raw, &plan); err != nil {
@@ -165,18 +182,15 @@ func TestChizhikPlanAndPrices(t *testing.T) {
 	if !plan.WithinBudget || plan.TotalCost > 3000 {
 		t.Fatalf("expected within budget 3000, got cost=%v within=%v", plan.TotalCost, plan.WithinBudget)
 	}
-	if plan.StoreID != "osm:123" {
+	if plan.StoreID != "shop:12345" {
 		t.Fatalf("storeId=%s", plan.StoreID)
 	}
-
-	// The source re-applies its prices before each plan; the manual save above
-	// remains a fallback only while the source is disabled.
 	foundOats := false
 	for _, s := range plan.Shopping {
 		if s.ItemID == "oats" {
 			foundOats = true
-			if s.UnitPrice != 48 {
-				t.Fatalf("expected auto oats price 48, got %v", s.UnitPrice)
+			if s.UnitPrice != 77 {
+				t.Fatalf("expected shop-specific auto oats price 77, got %v", s.UnitPrice)
 			}
 		}
 	}
@@ -207,5 +221,198 @@ func TestChizhikPlanAndPrices(t *testing.T) {
 	storeRaw := call("GET", "chizhik/stores?q=https%3A%2F%2Fchizhik.club%2Fcatalog%2F%3FshopId%3D42982", "", 200)
 	if !strings.Contains(string(storeRaw), "Добровольческая") || !strings.Contains(string(storeRaw), "42982") {
 		t.Fatalf("expected Dobrovolcheskaya store for shopId 42982, got %s", storeRaw)
+	}
+}
+
+func TestPriceSourceDefaultAndMigration(t *testing.T) {
+	db, err := openStore(t.TempDir() + "/source.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	a := &app{db: db}
+	st, err := a.loadChizhikState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.PriceSource != priceSourceByShop {
+		t.Fatalf("default source=%q, want %q", st.PriceSource, priceSourceByShop)
+	}
+
+	_, err = a.db.Exec(`INSERT INTO chizhik_state(id,data) VALUES(1,?)`, `{"store":{"id":"default","address":"x"},"budget":2500,"priceSource":"https://ration-prices.2-26-53-201.sslip.io/prices.json"}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err = a.loadChizhikState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.PriceSource != priceSourceByShop {
+		t.Fatalf("migrated source=%q, want %q", st.PriceSource, priceSourceByShop)
+	}
+
+	_, err = a.db.Exec(`UPDATE chizhik_state SET data=? WHERE id=1`, `{"store":{"id":"default","address":"x"},"budget":2500,"priceSource":""}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err = a.loadChizhikState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.PriceSource != "" {
+		t.Fatalf("explicitly disabled source=%q, want empty", st.PriceSource)
+	}
+}
+
+func TestPriceSourceFallbackAndValidation(t *testing.T) {
+	if got := priceSourceURL("https://example.test/prices/{shopId}.json", ChizhikStore{}); got != "" {
+		t.Fatalf("shop-less source URL=%q, want empty", got)
+	}
+	if got := priceSourceURL("https://example.test/prices/{shopId}.json", ChizhikStore{ShopID: "12345"}); got != "https://example.test/prices/12345.json" {
+		t.Fatalf("template source URL=%q", got)
+	}
+	if got := priceSourceURL(priceSourceByShop, ChizhikStore{ShopID: "https://chizhik.club/catalog/?shopId=42982"}); got != "https://ration-prices.2-26-53-201.sslip.io/prices/42982.json" {
+		t.Fatalf("shop source URL=%q", got)
+	}
+	if got := priceSourceURL(priceSourceByShop, ChizhikStore{ID: "osm:1"}); got != "" {
+		t.Fatalf("shop-less source URL=%q, want empty", got)
+	}
+	if _, err := fetchChizhikPrices(context.Background(), priceSourceByShop); err == nil {
+		t.Fatal("expected unresolved template URL to be rejected")
+	}
+
+}
+func TestChizhikPriceIsolationAndManualFallback(t *testing.T) {
+	db, err := openStore(t.TempDir() + "/isolation.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	a := &app{db: db}
+	call := func(method, target, body string, want int) []byte {
+		t.Helper()
+		code, data := a.response(httptest.NewRequest(method, "/api/"+target, strings.NewReader(body)))
+		if code != want {
+			t.Fatalf("%s %s: %d %s", method, target, code, data)
+		}
+		return data
+	}
+	itemPrice := func(raw []byte, id string) (float64, bool) {
+		var st struct {
+			Items []struct {
+				ID     string  `json:"id"`
+				Price  float64 `json:"price"`
+				Custom bool    `json:"custom"`
+			} `json:"items"`
+		}
+		if err := json.Unmarshal(raw, &st); err != nil {
+			t.Fatal(err)
+		}
+		for _, it := range st.Items {
+			if it.ID == id {
+				return it.Price, it.Custom
+			}
+		}
+		return 0, false
+	}
+
+	call("PUT", "chizhik/store", `{"id":"shopA","shopId":"42982","address":"A"}`, 200)
+	call("PUT", "chizhik/prices", `{"prices":{"oats":55}}`, 200)
+	call("PUT", "chizhik/store", `{"id":"shopB","shopId":"12345","address":"B"}`, 200)
+	price, custom := itemPrice(call("GET", "chizhik", "", 200), "oats")
+	if price != 39 || custom {
+		t.Fatalf("shop B leaked shop A price: price=%v custom=%v", price, custom)
+	}
+
+	requested := []string{}
+	priceServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requested = append(requested, r.URL.Path)
+		if strings.HasPrefix(r.URL.Path, "/fail/") {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"oats":48,"milk":66,"unknown":1,"bad":"free"}`))
+	}))
+	defer priceServer.Close()
+	call("PUT", "chizhik/source", `{"sourceUrl":"`+priceServer.URL+`/prices/{shopId}.json"}`, 200)
+	if len(requested) != 1 || requested[0] != "/prices/12345.json" {
+		t.Fatalf("unexpected source requests: %v", requested)
+	}
+	price, custom = itemPrice(call("GET", "chizhik", "", 200), "oats")
+	if price != 48 || custom {
+		t.Fatalf("auto oats: price=%v custom=%v", price, custom)
+	}
+
+	call("PUT", "chizhik/store", `{"id":"shopA","shopId":"42982","address":"A"}`, 200)
+	price, custom = itemPrice(call("GET", "chizhik", "", 200), "oats")
+	if price != 55 || !custom {
+		t.Fatalf("manual fallback lost: price=%v custom=%v", price, custom)
+	}
+
+	requested = nil
+	call("PUT", "chizhik/source", `{"sourceUrl":"`+priceServer.URL+`/fail/{shopId}.json"}`, 502)
+	if len(requested) != 1 || requested[0] != "/fail/42982.json" {
+		t.Fatalf("unexpected failed source requests: %v", requested)
+	}
+	state := call("GET", "chizhik", "", 200)
+	price, custom = itemPrice(state, "oats")
+	if price != 55 || !custom {
+		t.Fatalf("failed save changed prices: price=%v custom=%v", price, custom)
+	}
+	if !strings.Contains(string(state), `"priceSource":"`+priceServer.URL+`/prices/{shopId}.json"`) {
+		t.Fatalf("failed save overwrote source: %s", state)
+	}
+}
+
+func TestFetchChizhikPricesValidation(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/good":
+			_, _ = w.Write([]byte(`{"oats":12.345,"unknown":7,"bad":"free"}`))
+		case "/null":
+			_, _ = w.Write([]byte(`null`))
+		case "/array":
+			_, _ = w.Write([]byte(`[]`))
+		case "/empty":
+			_, _ = w.Write([]byte(`{"unknown":7}`))
+		default:
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	}))
+	defer server.Close()
+	prices, err := fetchChizhikPrices(context.Background(), server.URL+"/good")
+	if err != nil || prices["oats"] != 12.35 || len(prices) != 1 {
+		t.Fatalf("prices=%v err=%v", prices, err)
+	}
+	for _, path := range []string{"/null", "/array", "/empty", "/fail"} {
+		if _, err := fetchChizhikPrices(context.Background(), server.URL+path); err == nil {
+			t.Fatalf("expected error for %s", path)
+		}
+	}
+}
+
+func TestSaveChizhikPriceSourceRejectsBadURL(t *testing.T) {
+	db, err := openStore(t.TempDir() + "/source-validation.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	a := &app{db: db}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer server.Close()
+	body := `{"sourceUrl":"` + server.URL + `/fail/{shopId}.json"}`
+	code, data := a.response(httptest.NewRequest("PUT", "/api/chizhik/source", strings.NewReader(body)))
+	if code != http.StatusBadRequest {
+		t.Fatalf("bad source: %d %s", code, data)
+	}
+	st, err := a.loadChizhikState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.PriceSource != priceSourceByShop {
+		t.Fatalf("source=%q, want %q", st.PriceSource, priceSourceByShop)
 	}
 }

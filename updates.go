@@ -15,7 +15,7 @@ import (
 const repository = "Rulunchic/calorie-tracker"
 
 // Overridden by the native build from the Tauri package version.
-var currentVersion = "1.2.2"
+var currentVersion = "1.2.3"
 
 type release struct {
 	Tag        string `json:"tag_name"`
@@ -44,15 +44,21 @@ func (rel release) available() update {
 		return info
 	}
 	for _, asset := range rel.Assets {
+		if asset.State != "uploaded" {
+			continue
+		}
 		name := strings.ToLower(asset.Name)
-		if asset.State != "uploaded" || !strings.HasSuffix(name, ".apk") || strings.ContainsAny(name, "/\\") {
+		if !strings.HasSuffix(name, ".apk") || strings.ContainsAny(name, "/\\") {
 			continue
 		}
 		if strings.Contains(name, "x86") || strings.Contains(name, "armeabi") || strings.Contains(name, "armv7") || strings.Contains(name, "unsigned") {
 			continue
 		}
+		if !strings.Contains(name, "universal") && !strings.Contains(name, "arm64") && !strings.HasPrefix(name, "ration") {
+			continue
+		}
 		info.Download = "https://github.com/" + repository + "/releases/download/" + url.PathEscape(rel.Tag) + "/" + url.PathEscape(asset.Name)
-		if strings.Contains(name, "arm64") {
+		if strings.Contains(name, "universal") || strings.Contains(name, "arm64") {
 			break
 		}
 	}
@@ -60,7 +66,7 @@ func (rel release) available() update {
 }
 
 func checkRelease(ctx context.Context) (any, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.github.com/repos/"+repository+"/releases/latest", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.github.com/repos/"+repository+"/releases?per_page=100", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -76,9 +82,16 @@ func checkRelease(ctx context.Context) (any, error) {
 	if res.StatusCode == http.StatusNotFound {
 		return update{Current: currentVersion}, nil
 	}
-	var rel release
-	if res.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(res.Body, 2<<20)).Decode(&rel) != nil {
+	var releases []release
+	if res.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(res.Body, 4<<20)).Decode(&releases) != nil {
 		return nil, unavailable
 	}
-	return rel.available(), nil
+	best := update{Current: currentVersion}
+	for _, rel := range releases {
+		candidate := rel.available()
+		if semver.Compare("v"+candidate.Latest, "v"+best.Latest) > 0 {
+			best = candidate
+		}
+	}
+	return best, nil
 }
