@@ -116,3 +116,69 @@ func TestPackageWeight(t *testing.T) {
 		}
 	}
 }
+
+func TestChizhikPlanAndPrices(t *testing.T) {
+	path := t.TempDir() + "/diary.db"
+	db, err := openStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	a := &app{db: db}
+
+	call := func(method, target, body string, want int) []byte {
+		t.Helper()
+		req := httptest.NewRequest(method, "/api/"+target, strings.NewReader(body))
+		code, data := a.response(req)
+		if code != want {
+			t.Fatalf("%s %s: %d %s", method, target, code, data)
+		}
+		return data
+	}
+
+	// Select a nearby store and customize a price for it.
+	call("PUT", "chizhik/store", `{"id":"osm:123","name":"Чижик","address":"ул. Шевченко 34/1","city":"Новосибирск"}`, 200)
+	call("PUT", "chizhik/prices", `{"prices":{"oats":55,"chicken_drum":249}}`, 200)
+
+	raw := call("POST", "chizhik/plan", `{"budget":3000,"seed":0}`, 200)
+	var plan ChizhikPlan
+	if err := json.Unmarshal(raw, &plan); err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.Days) != 5 || len(plan.Shopping) == 0 {
+		t.Fatalf("unexpected plan: days=%d shop=%d", len(plan.Days), len(plan.Shopping))
+	}
+	if !plan.WithinBudget || plan.TotalCost > 3000 {
+		t.Fatalf("expected within budget 3000, got cost=%v within=%v", plan.TotalCost, plan.WithinBudget)
+	}
+	if plan.StoreID != "osm:123" {
+		t.Fatalf("storeId=%s", plan.StoreID)
+	}
+
+	// Verify custom price was applied to oats in shopping list.
+	foundOats := false
+	for _, s := range plan.Shopping {
+		if s.ItemID == "oats" {
+			foundOats = true
+			if s.UnitPrice != 55 {
+				t.Fatalf("expected custom oats price 55, got %v", s.UnitPrice)
+			}
+		}
+	}
+	if !foundOats {
+		t.Fatal("expected oats in shopping list")
+	}
+
+	// Apply Day 1 to diary and verify entries were inserted.
+	call("POST", "chizhik/apply", `{"date":"2026-12-15","day":1}`, 200)
+	var diaryResp struct {
+		Items []Entry   `json:"items"`
+		Total Nutrition `json:"total"`
+	}
+	if err := json.Unmarshal(call("GET", "diary?date=2026-12-15", "", 200), &diaryResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(diaryResp.Items) != len(plan.Days[0].Items) || diaryResp.Total.Calories < 1200 {
+		t.Fatalf("unexpected diary after apply: items=%d kcal=%v", len(diaryResp.Items), diaryResp.Total.Calories)
+	}
+}

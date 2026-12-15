@@ -35,6 +35,16 @@ func openStore(path string) (*sql.DB, error) {
         calories REAL NOT NULL, protein REAL NOT NULL, fat REAL NOT NULL, carbs REAL NOT NULL
     );
     CREATE INDEX IF NOT EXISTS diary ON entries(date);
+    CREATE TABLE IF NOT EXISTS chizhik_state (
+        id INTEGER PRIMARY KEY CHECK(id=1),
+        data TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS chizhik_prices (
+        store_id TEXT NOT NULL,
+        item_id TEXT NOT NULL,
+        price REAL NOT NULL,
+        PRIMARY KEY(store_id, item_id)
+    );
     `)
 	if err != nil {
 		db.Close()
@@ -91,6 +101,29 @@ func (a *app) dispatch(r *http.Request) (any, error) {
 		return currentVersion, nil
 	case "GET updates":
 		return checkRelease(r.Context())
+	case "GET chizhik":
+		return a.getChizhik()
+	case "GET chizhik/{id}":
+		if r.PathValue("id") == "stores" {
+			return searchChizhikStores(r)
+		}
+		return nil, failure{404, "Неизвестная операция"}
+	case "PUT chizhik/{id}":
+		switch r.PathValue("id") {
+		case "store":
+			return a.saveChizhikStore(r)
+		case "prices":
+			return a.saveChizhikPrices(r)
+		}
+		return nil, failure{404, "Неизвестная операция"}
+	case "POST chizhik/{id}":
+		switch r.PathValue("id") {
+		case "plan":
+			return a.generateChizhikPlan(r)
+		case "apply":
+			return a.applyChizhikDay(r)
+		}
+		return nil, failure{404, "Неизвестная операция"}
 	default:
 		return nil, failure{404, "Неизвестная операция"}
 	}

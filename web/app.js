@@ -1,4 +1,5 @@
 import { normalize, suggestions } from './foods.js'
+import { createPlanModal } from './plan.js'
 import { scanPhoto, scanVideo } from './scanner.js'
 
 const $ = (selector) => document.querySelector(selector)
@@ -644,6 +645,20 @@ $('#journal').onclick = () => {
   loadDay(today())
   window.scrollTo(0, 0)
 }
+const openPlan = createPlanModal({
+  api,
+  open,
+  close: () => dialog.close(),
+  showError,
+  notice,
+  icon,
+  escapeHTML,
+  number,
+  shortValues,
+  getDate: () => date,
+  onApplied: () => loadDay(date),
+})
+$('#plan').onclick = openPlan
 $('#history').onclick = () => history()
 $('#goals').onclick = () => goals()
 $('#add').onclick = () => {
