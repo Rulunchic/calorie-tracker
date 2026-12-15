@@ -673,10 +673,12 @@ func (a *app) loadChizhikState() (chizhikState, error) {
 	}
 	return st, nil
 }
+
 type priceValue struct {
 	price  float64
 	custom bool
 }
+
 func (a *app) saveChizhikState(st chizhikState) error {
 	raw, err := json.Marshal(st)
 	if err != nil {
