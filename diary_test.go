@@ -181,4 +181,13 @@ func TestChizhikPlanAndPrices(t *testing.T) {
 	if len(diaryResp.Items) != len(plan.Days[0].Items) || diaryResp.Total.Calories < 1200 {
 		t.Fatalf("unexpected diary after apply: items=%d kcal=%v", len(diaryResp.Items), diaryResp.Total.Calories)
 	}
+
+	// Verify shopId extraction and direct lookup by URL.
+	if got := extractShopID("https://chizhik.club/catalog/?shopId=42982"); got != "42982" {
+		t.Fatalf("extractShopID=%q", got)
+	}
+	storeRaw := call("GET", "chizhik/stores?q=https%3A%2F%2Fchizhik.club%2Fcatalog%2F%3FshopId%3D42982", "", 200)
+	if !strings.Contains(string(storeRaw), "Добровольческая") || !strings.Contains(string(storeRaw), "42982") {
+		t.Fatalf("expected Dobrovolcheskaya store for shopId 42982, got %s", storeRaw)
+	}
 }

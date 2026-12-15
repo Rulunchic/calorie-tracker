@@ -21,6 +21,7 @@ type ChizhikStore struct {
 	Name     string  `json:"name"`
 	Address  string  `json:"address"`
 	City     string  `json:"city,omitempty"`
+	ShopID   string  `json:"shopId,omitempty"`
 	Lat      float64 `json:"lat,omitempty"`
 	Lon      float64 `json:"lon,omitempty"`
 	Distance float64 `json:"distanceKm,omitempty"`
@@ -90,6 +91,42 @@ var defaultStore = ChizhikStore{
 	ID:      "default",
 	Name:    "Чижик (базовые цены)",
 	Address: "Выберите ближайший магазин",
+}
+
+// Stores verified by users that may not yet be mapped in OpenStreetMap.
+var knownChizhikStores = []ChizhikStore{
+	{
+		ID:      "chizhik:42982",
+		Name:    "Чижик",
+		Address: "Добровольческая улица, 6 (Шлюз)",
+		City:    "Новосибирск",
+		ShopID:  "42982",
+		Lat:     54.8500721,
+		Lon:     83.0449126,
+	},
+}
+
+func extractShopID(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if u, err := url.Parse(s); err == nil && u.RawQuery != "" {
+		if id := strings.TrimSpace(u.Query().Get("shopId")); id != "" {
+			s = id
+		}
+	}
+	digits := true
+	for _, ch := range s {
+		if ch < '0' || ch > '9' {
+			digits = false
+			break
+		}
+	}
+	if digits && len(s) >= 3 && len(s) <= 8 {
+		return s
+	}
+	return ""
 }
 
 // Typical discounter assortment (Светаево, Вернер, Щедрый год, Гранд Меню, Дикое море, produce).
@@ -247,9 +284,25 @@ func toChizhikStores(places []nominatimPlace, refLat, refLon float64, hasRef boo
 
 func searchChizhikStores(r *http.Request) (any, error) {
 	query := strings.TrimSpace(r.URL.Query().Get("q"))
-	if n := utf8.RuneCountInString(query); n < 2 || n > 120 {
-		return nil, invalid("Введите город или адрес (от 2 символов)")
+	if n := utf8.RuneCountInString(query); n < 2 || n > 180 {
+		return nil, invalid("Введите город, адрес или ссылку chizhik.club")
 	}
+
+	// Direct shopId or chizhik.club/catalog/?shopId=... link.
+	if shopID := extractShopID(query); shopID != "" {
+		for _, k := range knownChizhikStores {
+			if k.ShopID == shopID {
+				return []ChizhikStore{k}, nil
+			}
+		}
+		return []ChizhikStore{{
+			ID:      "chizhik:" + shopID,
+			Name:    "Чижик #" + shopID,
+			Address: "Каталог chizhik.club (shopId " + shopID + ")",
+			ShopID:  shopID,
+		}}, nil
+	}
+
 	key := strings.ToLower(query)
 	nominatimCache.mu.Lock()
 	if time.Now().After(nominatimCache.expires) {
@@ -272,24 +325,73 @@ func searchChizhikStores(r *http.Request) (any, error) {
 		hasRef = refLat != 0 && refLon != 0
 	}
 
-	// 2. Search for "Чижик <query>".
+	// 2. Collect matching verified stores (text match or within 25 km of geocoded point).
+	var stores []ChizhikStore
+	seenAddr := make(map[string]bool)
+	for _, k := range knownChizhikStores {
+		hay := strings.ToLower(k.Name + " " + k.Address + " " + k.City + " " + k.ShopID)
+		matched := strings.Contains(hay, key)
+		if !matched {
+			words := strings.Fields(strings.NewReplacer(",", " ", ".", " ").Replace(key))
+			if len(words) > 0 {
+				all := true
+				for _, w := range words {
+					if utf8.RuneCountInString(w) < 2 {
+						continue
+					}
+					if !strings.Contains(hay, w) {
+						all = false
+						break
+					}
+				}
+				matched = all
+			}
+		}
+		dist := 0.0
+		if hasRef && k.Lat != 0 && k.Lon != 0 {
+			dist = math.Round(haversineKm(refLat, refLon, k.Lat, k.Lon)*10) / 10
+			if dist <= 25 {
+				matched = true
+			}
+		}
+		if matched {
+			st := k
+			if hasRef {
+				st.Distance = dist
+			}
+			stores = append(stores, st)
+			seenAddr[strings.ToLower(st.Address)] = true
+		}
+	}
+
+	// 3. Search OpenStreetMap Nominatim for "Чижик <query>".
 	directURL := "https://nominatim.openstreetmap.org/search?format=jsonv2&addressdetails=1&limit=15&countrycodes=ru&q=" + url.QueryEscape("Чижик "+query)
 	places, err := fetchNominatim(r, directURL)
-	if err != nil {
+	if err != nil && len(stores) == 0 {
 		return nil, err
 	}
-	stores := toChizhikStores(places, refLat, refLon, hasRef)
+	osmStores := toChizhikStores(places, refLat, refLon, hasRef)
 
-	// 3. If user typed a street/district and direct search found few stores, search bounded around ref point.
-	if len(stores) < 3 && hasRef {
+	// 4. If user typed a street/district and direct search found few stores, search bounded around ref point.
+	if len(osmStores) < 3 && hasRef {
 		dLat := 0.16
 		dLon := 0.25
 		viewbox := fmt.Sprintf("%.5f,%.5f,%.5f,%.5f", refLon-dLon, refLat+dLat, refLon+dLon, refLat-dLat)
 		boxURL := "https://nominatim.openstreetmap.org/search?format=jsonv2&addressdetails=1&limit=15&countrycodes=ru&bounded=1&viewbox=" + viewbox + "&q=" + url.QueryEscape("Чижик")
 		if more, err := fetchNominatim(r, boxURL); err == nil {
 			combined := append(places, more...)
-			stores = toChizhikStores(combined, refLat, refLon, hasRef)
+			osmStores = toChizhikStores(combined, refLat, refLon, hasRef)
 		}
+	}
+
+	for _, s := range osmStores {
+		if !seenAddr[strings.ToLower(s.Address)] {
+			stores = append(stores, s)
+			seenAddr[strings.ToLower(s.Address)] = true
+		}
+	}
+	if hasRef {
+		sort.SliceStable(stores, func(i, j int) bool { return stores[i].Distance < stores[j].Distance })
 	}
 
 	if len(stores) > 15 {
@@ -390,8 +492,20 @@ func (a *app) saveChizhikStore(r *http.Request) (any, error) {
 	store.ID = strings.TrimSpace(store.ID)
 	store.Name = strings.TrimSpace(store.Name)
 	store.Address = strings.TrimSpace(store.Address)
-	if store.ID == "" || store.Name == "" || utf8.RuneCountInString(store.Address) > 200 {
-		return nil, invalid("Выберите магазин из списка")
+	store.City = strings.TrimSpace(store.City)
+	store.ShopID = extractShopID(store.ShopID)
+	if store.Name == "" {
+		store.Name = "Чижик"
+	}
+	if store.ID == "" {
+		if store.ShopID != "" {
+			store.ID = "chizhik:" + store.ShopID
+		} else if store.Address != "" {
+			store.ID = "custom:" + strings.ToLower(store.Address)
+		}
+	}
+	if store.ID == "" || store.Address == "" || utf8.RuneCountInString(store.Address) > 200 {
+		return nil, invalid("Укажите адрес магазина")
 	}
 	st, err := a.loadChizhikState()
 	if err != nil {

@@ -13,6 +13,24 @@ export function createPlanModal({ api, open, close, showError, notice, icon, esc
   let foundStores = []
   let lastQuery = ''
 
+  function catalogURL(store) {
+    return store?.shopId
+      ? 'https://chizhik.club/catalog/?shopId=' + encodeURIComponent(store.shopId)
+      : 'https://chizhik.club/catalog/'
+  }
+
+  async function openExternal(url) {
+    try {
+      if (window.__TAURI__) {
+        await window.__TAURI__.core.invoke('plugin:opener|open_url', { url })
+      } else {
+        window.open(url, '_blank', 'noopener')
+      }
+    } catch {
+      showError(Error('Не удалось открыть сайт. Проверьте браузер на устройстве.'))
+    }
+  }
+
   async function loadAndRender(tab = activeTab) {
     activeTab = tab
     open('План · Чижик', '<p class="hint">Загружаем данные…</p>')
@@ -143,22 +161,29 @@ export function createPlanModal({ api, open, close, showError, notice, icon, esc
       ? `<div class="scroll-list">${foundStores
           .map(
             (s, idx) => `<button type="button" class="choice" data-store-idx="${idx}">
-              <span>${escapeHTML(s.address)}<small>${escapeHTML(s.city || 'Чижик')}${s.distanceKm ? ` · ${number(s.distanceKm, 1)} км` : ''}</small></span>
+              <span>${escapeHTML(s.address)}<small>${escapeHTML(s.city || 'Чижик')}${s.shopId ? ` · #${escapeHTML(s.shopId)}` : ''}${s.distanceKm ? ` · ${number(s.distanceKm, 1)} км` : ''}</small></span>
               ${s.id === store.id ? icon('Check') : icon('MapPin')}
             </button>`,
           )
           .join('')}</div>`
-      : '<p class="hint">Введите ваш город, район или улицу — найдём ближайшие магазины «Чижик» на карте OpenStreetMap. У каждого выбранного магазина сохраняются свои цены.</p>'
+      : '<p class="hint">Введите город, улицу или вставьте ссылку вида chizhik.club/catalog/?shopId=42982. У каждого магазина сохраняются свои цены.</p>'
 
     return `<div class="panel">
         <strong>Выбранный магазин</strong>
-        ${escapeHTML(store.name)} — ${escapeHTML(storeLine)}
+        ${escapeHTML(store.name)} — ${escapeHTML(storeLine)}${store.shopId ? ` (shopId ${escapeHTML(store.shopId)})` : ''}
       </div>
+      <button type="button" class="outline open-catalog">Открыть каталог этого Чижика на chizhik.club</button>
       <form id="store-search-form" class="row search">
-        <input name="q" type="search" placeholder="Город или адрес, например: Новосибирск" value="${escapeHTML(lastQuery)}" required minlength="2">
+        <input name="q" type="search" placeholder="Город, адрес или ссылка chizhik.club" value="${escapeHTML(lastQuery)}" required minlength="2">
         <button type="submit" class="primary" aria-label="Найти магазины">${icon('Search')}</button>
       </form>
-      ${listHTML}`
+      ${listHTML}
+      <form id="custom-store-form" class="plan-meal">
+        <div class="plan-meal-head"><span>Нет магазина в списке? Добавить вручную</span></div>
+        <input name="address" placeholder="Адрес, например: Добровольческая ул., 6" required minlength="3">
+        <input name="shopId" placeholder="Ссылка chizhik.club или shopId (необязательно)">
+        <button type="submit" class="outline">Сохранить свой магазин</button>
+      </form>`
   }
 
   function renderPricesTab(store, items) {
@@ -186,7 +211,8 @@ export function createPlanModal({ api, open, close, showError, notice, icon, esc
       )
       .join('')
 
-    return `<p class="hint">Цены для «${escapeHTML(store.address || store.name)}». Скорректируйте позиции под ваш магазин — план питания будет считать корзину по ним.</p>
+    return `<p class="hint">Цены для «${escapeHTML(store.address || store.name)}». Откройте каталог магазина на сайте, сверьте цены и сохраните — план питания пересчитается по ним.</p>
+      <button type="button" class="outline open-catalog">Посмотреть цены на chizhik.club</button>
       <form id="prices-form">
         <div class="scroll-list">${groupsHTML}</div>
         <div class="row">
@@ -209,6 +235,30 @@ export function createPlanModal({ api, open, close, showError, notice, icon, esc
       pickStore.onclick = () => {
         activeTab = 'store'
         render()
+      }
+    }
+
+    document.querySelectorAll('dialog .open-catalog').forEach((btn) => {
+      btn.onclick = () => openExternal(catalogURL(state.store))
+    })
+
+    const customStoreForm = document.querySelector('#custom-store-form')
+    if (customStoreForm) {
+      customStoreForm.onsubmit = async (e) => {
+        e.preventDefault()
+        const address = customStoreForm.address.value.trim()
+        const shopId = customStoreForm.shopId.value.trim()
+        const btn = customStoreForm.querySelector('[type=submit]')
+        btn.disabled = true
+        try {
+          state = await api('chizhik/store', 'PUT', { name: 'Чижик', address, shopId })
+          activeTab = 'plan'
+          render()
+          notice('Магазин добавлен и выбран')
+        } catch (error) {
+          showError(error)
+          btn.disabled = false
+        }
       }
     }
 
