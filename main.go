@@ -114,6 +114,8 @@ func (a *app) dispatch(r *http.Request) (any, error) {
 			return a.saveChizhikStore(r)
 		case "prices":
 			return a.saveChizhikPrices(r)
+		case "source":
+			return a.saveChizhikPriceSource(r)
 		}
 		return nil, failure{404, "Неизвестная операция"}
 	case "POST chizhik/{id}":

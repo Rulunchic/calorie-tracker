@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -135,6 +136,19 @@ func TestChizhikPlanAndPrices(t *testing.T) {
 		}
 		return data
 	}
+	priceServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"oats":48,"chicken_drum":199}`))
+	}))
+	defer priceServer.Close()
+	sourceRaw := call("PUT", "chizhik/source", `{"sourceUrl":"`+priceServer.URL+`"}`, 200)
+	if !strings.Contains(string(sourceRaw), `"updated":2`) {
+		t.Fatalf("unexpected source response: %s", sourceRaw)
+	}
+	stateRaw := call("GET", "chizhik", "", 200)
+	if !strings.Contains(string(stateRaw), `"priceSource":"`+priceServer.URL+`"`) {
+		t.Fatalf("source not saved: %s", stateRaw)
+	}
 
 	// Select a nearby store and customize a price for it.
 	call("PUT", "chizhik/store", `{"id":"osm:123","name":"Чижик","address":"ул. Шевченко 34/1","city":"Новосибирск"}`, 200)
@@ -155,18 +169,22 @@ func TestChizhikPlanAndPrices(t *testing.T) {
 		t.Fatalf("storeId=%s", plan.StoreID)
 	}
 
-	// Verify custom price was applied to oats in shopping list.
+	// The source re-applies its prices before each plan; the manual save above
+	// remains a fallback only while the source is disabled.
 	foundOats := false
 	for _, s := range plan.Shopping {
 		if s.ItemID == "oats" {
 			foundOats = true
-			if s.UnitPrice != 55 {
-				t.Fatalf("expected custom oats price 55, got %v", s.UnitPrice)
+			if s.UnitPrice != 48 {
+				t.Fatalf("expected auto oats price 48, got %v", s.UnitPrice)
 			}
 		}
 	}
 	if !foundOats {
 		t.Fatal("expected oats in shopping list")
+	}
+	if !strings.Contains(plan.Note, "Цены обновлены автоматически") {
+		t.Fatalf("missing auto-price note: %s", plan.Note)
 	}
 
 	// Apply Day 1 to diary and verify entries were inserted.

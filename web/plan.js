@@ -211,12 +211,26 @@ export function createPlanModal({ api, open, close, showError, notice, icon, esc
       )
       .join('')
 
-    return `<p class="hint">Цены для «${escapeHTML(store.address || store.name)}». Откройте каталог магазина на сайте, сверьте цены и сохраните — план питания пересчитается по ним.</p>
+    const source = state.priceSource || ''
+    const status = state.priceStatus || ''
+    return `<p class="hint">План автоматически обновляет цены из настроенного источника. Если источник недоступен — используются последние сохранённые цены. Ручные значения остаются резервным вариантом.</p>
+      <form id="source-form" class="stack">
+        <label>
+          Источник цен (HTTPS URL с JSON вида {"oats": 55})
+          <input id="price-source" type="url" placeholder="https://…/prices.json" value="${escapeHTML(source)}">
+        </label>
+        <div class="row">
+          <button type="submit" class="primary">Сохранить и обновить цены</button>
+          <button type="button" id="clear-source" class="outline">Отключить автообновление</button>
+        </div>
+      </form>
+      ${status ? `<p class="hint" id="source-status">${escapeHTML(status)}</p>` : ''}
+      <p class="hint">Для «${escapeHTML(store.address || store.name)}». Можно вручную скорректировать цены и сохранить — план пересчитается по ним.</p>
       <button type="button" class="outline open-catalog">Посмотреть цены на chizhik.club</button>
       <form id="prices-form">
         <div class="scroll-list">${groupsHTML}</div>
         <div class="row">
-          <button type="button" id="reset-prices" class="outline">Сбросить</button>
+          <button type="button" id="reset-prices" class="outline">Сбросить ручные цены</button>
           <button type="submit" class="primary">Сохранить цены</button>
         </div>
       </form>`
@@ -269,6 +283,10 @@ export function createPlanModal({ api, open, close, showError, notice, icon, esc
         const btn = planForm.querySelector('[type=submit]')
         btn.disabled = true
         try {
+          if (state?.priceSource) {
+            btn.textContent = 'Обновляем цены…'
+            state = await api('chizhik')
+          }
           state.plan = await api('chizhik/plan', 'POST', { budget, seed })
           state.budget = budget
           activeDay = 1
@@ -359,6 +377,28 @@ export function createPlanModal({ api, open, close, showError, notice, icon, esc
       }
     })
 
+    const sourceForm = document.querySelector('#source-form')
+    if (sourceForm) {
+      const saveSource = async (sourceUrl) => {
+        const submit = sourceForm.querySelector('[type=submit]')
+        submit.disabled = true
+        try {
+          state = await api('chizhik/source', 'PUT', { sourceUrl })
+          render()
+          notice(sourceUrl ? 'Источник цен подключён, цены обновлены' : 'Автообновление отключено')
+        } catch (error) {
+          showError(error)
+          submit.disabled = false
+        }
+      }
+      sourceForm.onsubmit = (e) => {
+        e.preventDefault()
+        saveSource(sourceForm.querySelector('#price-source').value.trim())
+      }
+      const clearSource = document.querySelector('#clear-source')
+      if (clearSource) clearSource.onclick = () => saveSource('')
+    }
+
     const pricesForm = document.querySelector('#prices-form')
     if (pricesForm) {
       pricesForm.onsubmit = async (e) => {
@@ -366,9 +406,7 @@ export function createPlanModal({ api, open, close, showError, notice, icon, esc
         const prices = {}
         pricesForm.querySelectorAll('[data-price-id]').forEach((input) => {
           const val = Number(String(input.value).replace(',', '.'))
-          if (Number.isFinite(val) && val > 0) {
-            prices[input.dataset.priceId] = val
-          }
+          if (Number.isFinite(val) && val > 0) prices[input.dataset.priceId] = val
         })
         const btn = pricesForm.querySelector('[type=submit]')
         btn.disabled = true
@@ -392,7 +430,7 @@ export function createPlanModal({ api, open, close, showError, notice, icon, esc
           try {
             state = await api('chizhik/prices', 'PUT', { reset: true })
             render()
-            notice('Цены сброшены к базовым')
+            notice('Ручные цены сброшены к базовым')
           } catch (error) {
             showError(error)
             resetBtn.disabled = false

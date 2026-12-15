@@ -15,7 +15,7 @@ import (
 const repository = "Rulunchic/calorie-tracker"
 
 // Overridden by the native build from the Tauri package version.
-var currentVersion = "1.2.1"
+var currentVersion = "1.2.2"
 
 type release struct {
 	Tag        string `json:"tag_name"`

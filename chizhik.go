@@ -1,11 +1,15 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/url"
 	"sort"
@@ -15,6 +19,179 @@ import (
 	"time"
 	"unicode/utf8"
 )
+
+type chizhikState struct {
+	Store       ChizhikStore `json:"store"`
+	Budget      float64      `json:"budget"`
+	PriceSource string       `json:"priceSource,omitempty"`
+	PriceStatus string       `json:"priceStatus,omitempty"`
+	Plan        *ChizhikPlan `json:"plan,omitempty"`
+}
+
+const defaultPriceSource = "https://ration-prices.2-26-53-201.sslip.io/prices.json"
+
+// priceSourceClient has a bounded transport: source URLs are untrusted input
+// and must never be allowed to hang the UI or grow without limit.
+var priceSourceClient = &http.Client{
+	Timeout: 12 * time.Second,
+	Transport: &http.Transport{
+		DialContext:         (&net.Dialer{Timeout: 4 * time.Second}).DialContext,
+		MaxIdleConns:        4,
+		IdleConnTimeout:     15 * time.Second,
+		TLSHandshakeTimeout: 4 * time.Second,
+		DisableKeepAlives:   true,
+	},
+	CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 2 || !validPriceSourceURL(req.URL.String()) {
+			return errors.New("недопустимый адрес перенаправления источника цен")
+		}
+		return nil
+	},
+}
+
+func validPriceSourceURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" || u.Fragment != "" {
+		return false
+	}
+	if strings.EqualFold(u.Scheme, "https") {
+		return true
+	}
+	host := u.Hostname()
+	return strings.EqualFold(u.Scheme, "http") && (host == "127.0.0.1" || host == "localhost" || host == "::1")
+}
+
+func normalizePriceSource(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", nil
+	}
+	if !validPriceSourceURL(raw) {
+		return "", invalid("Источник цен должен быть HTTPS-ссылкой, для локальных тестов — http://127.0.0.1")
+	}
+	return raw, nil
+}
+
+func fetchChizhikPrices(ctx context.Context, sourceURL string) (map[string]float64, error) {
+	if !validPriceSourceURL(sourceURL) {
+		return nil, invalid("Не задан корректный HTTPS-источник цен")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, sourceURL, nil)
+	if err != nil {
+		return nil, invalid("Не удалось создать запрос к источнику цен")
+	}
+	req.Header.Set("Accept", "application/json")
+	resp, err := priceSourceClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("источник цен недоступен: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("источник цен вернул HTTP %d", resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+	if err != nil {
+		return nil, fmt.Errorf("не удалось прочитать ответ источника цен: %w", err)
+	}
+	var object map[string]json.RawMessage
+	if err := json.Unmarshal(bytes.TrimSpace(body), &object); err != nil {
+		return nil, invalid("Источник цен должен возвращать JSON с ценами товаров")
+	}
+	valid := make(map[string]bool, len(defaultChizhikItems))
+	for _, it := range defaultChizhikItems {
+		valid[it.ID] = true
+	}
+	prices := make(map[string]float64, len(object))
+	for id, rawPrice := range object {
+		if !valid[id] {
+			continue
+		}
+		var price float64
+		if err := json.Unmarshal(rawPrice, &price); err != nil || math.IsNaN(price) || math.IsInf(price, 0) || price < 1 || price > 20000 {
+			return nil, invalid(fmt.Sprintf("Некорректная цена для товара %s", id))
+		}
+		prices[id] = math.Round(price*100) / 100
+	}
+	if len(prices) == 0 {
+		return nil, invalid("В источнике цен нет подходящих товаров")
+	}
+	return prices, nil
+}
+
+func (a *app) refreshChizhikPrices(ctx context.Context, storeID, sourceURL string, requireSuccess bool) (int, string, error) {
+	prices, err := fetchChizhikPrices(ctx, sourceURL)
+	if err != nil {
+		if requireSuccess {
+			return 0, "", err
+		}
+		return 0, "Не удалось обновить цены автоматически, использованы сохранённые.", nil
+	}
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		if requireSuccess {
+			return 0, "", err
+		}
+		return 0, "Не удалось сохранить автоматические цены, использованы сохранённые.", nil
+	}
+	stmt, err := tx.PrepareContext(ctx, `INSERT INTO chizhik_prices(store_id, item_id, price) VALUES(?,?,?) ON CONFLICT(store_id, item_id) DO UPDATE SET price=excluded.price`)
+	if err != nil {
+		tx.Rollback()
+		if requireSuccess {
+			return 0, "", err
+		}
+		return 0, "Не удалось сохранить автоматические цены, использованы сохранённые.", nil
+	}
+	count := 0
+	for id, price := range prices {
+		if _, err := stmt.ExecContext(ctx, storeID, id, price); err != nil {
+			stmt.Close()
+			tx.Rollback()
+			if requireSuccess {
+				return 0, "", err
+			}
+			return 0, "Не удалось сохранить автоматические цены, использованы сохранённые.", nil
+		}
+		count++
+	}
+	stmt.Close()
+	if err := tx.Commit(); err != nil {
+		if requireSuccess {
+			return 0, "", err
+		}
+		return 0, "Не удалось сохранить автоматические цены, использованы сохранённые.", nil
+	}
+	return count, fmt.Sprintf("Цены обновлены автоматически: %d товаров.", count), nil
+}
+
+func (a *app) saveChizhikPriceSource(r *http.Request) (any, error) {
+	var req struct {
+		SourceURL string `json:"sourceUrl"`
+	}
+	if err := decode(r, &req); err != nil {
+		return nil, err
+	}
+	sourceURL, err := normalizePriceSource(req.SourceURL)
+	if err != nil {
+		return nil, err
+	}
+	st, err := a.loadChizhikState()
+	if err != nil {
+		return nil, err
+	}
+	st.PriceSource = sourceURL
+	st.PriceStatus = ""
+	count := 0
+	if sourceURL != "" {
+		count, st.PriceStatus, err = a.refreshChizhikPrices(r.Context(), st.Store.ID, sourceURL, true)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if err := a.saveChizhikState(st); err != nil {
+		return nil, err
+	}
+	return map[string]any{"sourceUrl": sourceURL, "status": st.PriceStatus, "updated": count}, nil
+}
 
 type ChizhikStore struct {
 	ID       string  `json:"id"`
@@ -55,15 +232,15 @@ type PlanDay struct {
 }
 
 type ShoppingItem struct {
-	ItemID      string  `json:"itemId"`
-	Name        string  `json:"name"`
-	Weighted    bool    `json:"weighted,omitempty"`
-	NeedGrams   float64 `json:"needGrams"`
-	PackGrams   float64 `json:"packGrams"`
-	Packs       int     `json:"packs,omitempty"`
-	BuyGrams    float64 `json:"buyGrams"`
-	UnitPrice   float64 `json:"unitPrice"`
-	TotalCost   float64 `json:"totalCost"`
+	ItemID    string  `json:"itemId"`
+	Name      string  `json:"name"`
+	Weighted  bool    `json:"weighted,omitempty"`
+	NeedGrams float64 `json:"needGrams"`
+	PackGrams float64 `json:"packGrams"`
+	Packs     int     `json:"packs,omitempty"`
+	BuyGrams  float64 `json:"buyGrams"`
+	UnitPrice float64 `json:"unitPrice"`
+	TotalCost float64 `json:"totalCost"`
 }
 
 type ChizhikPlan struct {
@@ -79,12 +256,6 @@ type ChizhikPlan struct {
 	DailyAvg     Nutrition      `json:"dailyAvg"`
 	Days         []PlanDay      `json:"days"`
 	Shopping     []ShoppingItem `json:"shopping"`
-}
-
-type chizhikState struct {
-	Store  ChizhikStore `json:"store"`
-	Budget float64      `json:"budget"`
-	Plan   *ChizhikPlan `json:"plan,omitempty"`
 }
 
 var defaultStore = ChizhikStore{
@@ -405,8 +576,9 @@ func searchChizhikStores(r *http.Request) (any, error) {
 
 func (a *app) loadChizhikState() (chizhikState, error) {
 	st := chizhikState{
-		Store:  defaultStore,
-		Budget: 2500,
+		Store:       defaultStore,
+		Budget:      2500,
+		PriceSource: defaultPriceSource,
 	}
 	var raw string
 	err := a.db.QueryRow("SELECT data FROM chizhik_state WHERE id=1").Scan(&raw)
@@ -416,9 +588,19 @@ func (a *app) loadChizhikState() (chizhikState, error) {
 	if err != nil {
 		return st, err
 	}
-	if json.Unmarshal([]byte(raw), &st) != nil {
-		return chizhikState{Store: defaultStore, Budget: 2500}, nil
+	var saved struct {
+		chizhikState
+		PriceSource *string `json:"priceSource"`
 	}
+	if err := json.Unmarshal([]byte(raw), &saved); err != nil {
+		return st, nil
+	}
+	if saved.PriceSource == nil || *saved.PriceSource == "" && !strings.Contains(raw, `"priceSource":""`) {
+		// Existing v1.2.1 state predates the source field: opt it in to automatic prices.
+		saved.PriceSource = &st.PriceSource
+	}
+	st = saved.chizhikState
+	st.PriceSource = *saved.PriceSource
 	if st.Store.ID == "" {
 		st.Store = defaultStore
 	}
@@ -467,6 +649,22 @@ func (a *app) chizhikCatalog(storeID string) ([]ChizhikItem, error) {
 	return items, nil
 }
 
+func (a *app) chizhikPriceOverview(storeID string) (any, error) {
+	st, err := a.loadChizhikState()
+	if err != nil {
+		return nil, err
+	}
+	items, err := a.chizhikCatalog(storeID)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"sourceUrl": st.PriceSource,
+		"status":    st.PriceStatus,
+		"items":     items,
+	}, nil
+}
+
 func (a *app) getChizhik() (any, error) {
 	st, err := a.loadChizhikState()
 	if err != nil {
@@ -477,10 +675,12 @@ func (a *app) getChizhik() (any, error) {
 		return nil, err
 	}
 	return map[string]any{
-		"store":  st.Store,
-		"budget": st.Budget,
-		"items":  items,
-		"plan":   st.Plan,
+		"store":       st.Store,
+		"budget":      st.Budget,
+		"priceSource": st.PriceSource,
+		"priceStatus": st.PriceStatus,
+		"items":       items,
+		"plan":        st.Plan,
 	}, nil
 }
 
@@ -812,10 +1012,20 @@ func (a *app) generateChizhikPlan(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	priceNote := ""
+	if st.PriceSource != "" {
+		_, status, _ := a.refreshChizhikPrices(r.Context(), st.Store.ID, st.PriceSource, false)
+		if status != "" {
+			st.PriceStatus = status
+			priceNote = status
+			_ = a.saveChizhikState(st)
+		}
+	}
 	items, err := a.chizhikCatalog(st.Store.ID)
 	if err != nil {
 		return nil, err
 	}
+
 	byID := make(map[string]ChizhikItem, len(items))
 	for _, it := range items {
 		byID[it.ID] = it
@@ -835,7 +1045,7 @@ func (a *app) generateChizhikPlan(r *http.Request) (any, error) {
 	var chosenAvg Nutrition
 	var chosenTier string
 	withinBudget := false
-	note := ""
+	note := priceNote
 
 	// Try tiers from balanced to economy at full calorie target.
 	for _, tier := range chizhikTiers {
@@ -855,7 +1065,7 @@ func (a *app) generateChizhikPlan(r *http.Request) (any, error) {
 			if cost <= req.Budget {
 				chosenDays, chosenShopping, chosenCost, chosenAvg, chosenTier = days, shop, cost, avg, econ.name
 				withinBudget = true
-				note = "Порции немного уменьшены, чтобы уложиться в заданный бюджет."
+				note = priceNote + " Порции немного уменьшены, чтобы уложиться в заданный бюджет."
 				break
 			}
 			if cost < chosenCost {
@@ -865,7 +1075,11 @@ func (a *app) generateChizhikPlan(r *http.Request) (any, error) {
 	}
 
 	if !withinBudget {
-		note = fmt.Sprintf("Минимальная корзина под вашу норму КБЖУ стоит около %.0f ₽. Показан самый экономный вариант — можно увеличить бюджет или скорректировать цены магазина.", chosenCost)
+		if priceNote != "" && note != priceNote {
+			note = priceNote + " " + fmt.Sprintf("Минимальная корзина под вашу норму КБЖУ стоит около %.0f ₽. Показан самый экономный вариант — можно увеличить бюджет или скорректировать цены магазина.", chosenCost)
+		} else {
+			note = fmt.Sprintf("Минимальная корзина под вашу норму КБЖУ стоит около %.0f ₽. Показан самый экономный вариант — можно увеличить бюджет или скорректировать цены магазина.", chosenCost)
+		}
 	}
 
 	plan := &ChizhikPlan{
